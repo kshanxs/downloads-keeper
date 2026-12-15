@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.4
 
 - **A page that explains itself.** It says what the app does, shows how Jellyseerr, Transmission,
   pyLoad, qBittorrent, Radarr, Sonarr, Prowlarr, Recyclarr and Jellyfin connect through the keeper's
