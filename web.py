@@ -42,7 +42,7 @@ APPS = {"radarr": "Radarr", "sonarr": "Sonarr", "prowlarr": "Prowlarr", "jellyfi
 OPTIONAL = {"prowlarr", "jellyfin"}  # only for the hourly checks: an indexer proxy, a library on all of Downloads
 KEY_RE = re.compile(r"^[A-Za-z0-9]{16,128}$")
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
-MIN_PASSWORD = 8
+MIN_PASSWORD = 8  # bytes, like MAX_PASSWORD
 MAX_PASSWORD = 256  # bytes: hashing costs the length squared, and nginx's musl crypt refuses longer keys
 
 
@@ -186,8 +186,9 @@ def apply_form(form: dict[str, list[str]], saved: dict[str, str], current_user: 
     if password:
         if not USER_RE.match(user):
             errors.append("The Transmission username can use letters, digits and . _ @ - (up to 64).")
-        elif len(password) < MIN_PASSWORD or len(password.encode()) > MAX_PASSWORD or "\n" in password:
-            errors.append(f"The Transmission password needs {MIN_PASSWORD} to {MAX_PASSWORD} characters.")
+        elif not MIN_PASSWORD <= len(password.encode()) <= MAX_PASSWORD or "\n" in password:
+            errors.append(f"The Transmission password needs {MIN_PASSWORD} to {MAX_PASSWORD} bytes "
+                          "(a letter or digit is one byte, an accented letter or emoji 2 to 4).")
         else:
             login = (user, password)
     elif user and user != current_user:

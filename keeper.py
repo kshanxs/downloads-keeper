@@ -6,7 +6,7 @@ library only.
 Transmission is the movie and TV client (Radarr and Sonarr use it too); qBittorrent is for everything
 else and the keeper never touches its torrents.
 
-Every tick (default 60 s):
+Every tick (default 60 s), after making Media/Movies and Media/TV if they are missing:
   1. Transmission: once a torrent's file list is known, unwanted executables (BLOCKED_FILES) are
      unticked and the keeper decides whether it is a movie (or a pack of movies) or a show. Movies
      move to Torrents/Movies (Radarr's Transmission folder), get seeding limits, and are added to
@@ -15,11 +15,13 @@ Every tick (default 60 s):
      file explicitly. Radarr then tells Jellyfin. TV works the same way with Sonarr and Torrents/TV.
      Seeding stops at ratio SEED_RATIO (Transmission) or after SEED_MINUTES (keeper); a torrent
      whose videos are already in the library is then removed from Transmission. Its data is deleted
-     only when every file has a copy in Media; otherwise it stays in Torrents/ and the report lists it.
+     only when every file has a copy in Media (a hardlink, or a regular file with the same name, size and
+     bytes up to COMPARE_MAX); otherwise it stays in Torrents/ and the report lists it.
   2. Loose items at the top of Downloads (pyLoad always saves there: its image forces
      --storagedir /downloads): once quiet for 30 min, movies are imported (moved) into Radarr the
      same way, everything else (and whatever an import leaves) moves into Files/. Empty folders are removed.
-  3. Hourly: puts drifted app settings back (qBittorrent paths, Radarr root and clients) and writes the
+     An item holding symlinks is never imported, and one Radarr or Sonarr is still importing stays put.
+  3. Hourly (and again next tick when it failed): puts drifted app settings back (qBittorrent paths, Radarr root and clients) and writes the
      report (the app's own copy, and "Keeper report.md" in Downloads). Only empty folders are deleted.
 
 API keys are looked up again on every tick (web.api_keys), so a key saved on the page works at once.
@@ -33,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 import traceback
@@ -78,6 +81,7 @@ APP_LITTER = {"complete", "incomplete", "movies", "shows", "tv", "temp", "watch"
 
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm"}
 MIN_VIDEO = 200 * 1024 * 1024
+COMPARE_MAX = 64 * 1024 * 1024  # bytes: a bigger same-name file in Media that is not a hardlink is kept, never read
 TV_RE = re.compile(
     r"\bS\d{1,2}[ ._-]?E\d{1,3}\b|\bS\d{1,2}\b|\b\d{1,2}x\d{2}\b|\bSeasons?[ ._-]?\d+|"
     r"\bComplete[ ._-]Series\b|\bEpisodes?[ ._-]?\d+|\bE\d{2,3}[ ._-]?E\d{2,3}\b",
@@ -296,6 +300,8 @@ class State:
                 self.data[k] = v
 
     def save(self):
+        if DRY_RUN:  # a dry run's decisions must not stop the real run from handling a torrent
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, indent=1))
@@ -424,6 +430,20 @@ def ensure_series(match: dict, release: str = "") -> int:
     return sonarr("POST", "/series", body)["id"]
 
 
+class StillImporting(Exception):
+    """Radarr or Sonarr has not finished a ManualImport within 10 minutes; it may still move the files."""
+
+
+def wait_for_import(arr, app: str, cmd: dict) -> dict:
+    """The ManualImport command once it has ended. Raises StillImporting after 10 minutes."""
+    for _ in range(120):
+        time.sleep(5)
+        st = arr("GET", f"/command/{cmd['id']}")
+        if st.get("status") in ("completed", "failed", "aborted", "cancelled"):
+            return st
+    raise StillImporting(f"{app} is still importing after 10 minutes")
+
+
 def sonarr_import(path: str, series_id: int, download_id: str | None, mode: str) -> tuple[int, list[str]]:
     """Ask Sonarr to import every episode file under `path` for this show. Returns (files, problems)."""
     params = {"folder": path, "filterExistingFiles": "true", "seriesId": series_id}
@@ -447,14 +467,10 @@ def sonarr_import(path: str, series_id: int, download_id: str | None, mode: str)
     if DRY_RUN:
         log(f"[dry-run] would import {len(files)} episode file(s) from {path}")
         return len(files), problems
-    cmd = sonarr("POST", "/command", {"name": "ManualImport", "files": files, "importMode": mode})
-    for _ in range(120):
-        time.sleep(5)
-        st = sonarr("GET", f"/command/{cmd['id']}")
-        if st.get("status") in ("completed", "failed", "aborted", "cancelled"):
-            if st["status"] != "completed":
-                return 0, problems + [f"Sonarr import {st['status']}: {st.get('message') or ''}"]
-            break
+    st = wait_for_import(sonarr, "Sonarr", sonarr("POST", "/command", {"name": "ManualImport", "files": files,
+                                                                       "importMode": mode}))
+    if st["status"] != "completed":
+        return 0, problems + [f"Sonarr import {st['status']}: {st.get('message') or ''}"]
     return len(files), problems
 
 
@@ -479,15 +495,11 @@ def manual_import(path: str, movie_by_file: dict[str, int], download_id: str | N
     if DRY_RUN:
         log(f"[dry-run] would import {len(files)} file(s) from {path}")
         return len(files), problems
-    cmd = radarr("POST", "/command", {"name": "ManualImport", "files": files, "importMode": mode})
-    for _ in range(120):
-        time.sleep(5)
-        st = radarr("GET", f"/command/{cmd['id']}")
-        if st.get("status") in ("completed", "failed", "aborted", "cancelled"):
-            if st["status"] != "completed":
-                problems.append(f"Radarr import {st['status']}: {st.get('message') or st.get('exception', '')[:200]}")
-                return 0, problems
-            break
+    st = wait_for_import(radarr, "Radarr", radarr("POST", "/command", {"name": "ManualImport", "files": files,
+                                                                       "importMode": mode}))
+    if st["status"] != "completed":
+        problems.append(f"Radarr import {st['status']}: {st.get('message') or st.get('exception', '')[:200]}")
+        return 0, problems
     done = 0
     for mid in set(f["movieId"] for f in files):
         if (radarr("GET", f"/movie/{mid}") or {}).get("hasFile"):
@@ -606,7 +618,10 @@ def handle_torrents(state: State) -> None:
             if m.get("movieId"):
                 by_file[os.path.join(t["save_path"], f)] = m["movieId"]
                 by_file[os.path.basename(f)] = m["movieId"]
-        n, problems = manual_import(content, by_file, h, "copy")
+        try:
+            n, problems = manual_import(content, by_file, h, "copy")
+        except StillImporting as e:  # counted as a try; the next tick finds the import in Radarr's history
+            n, problems = 0, [str(e)]
         if n:
             finish(state, h, rec, f"imported {n} movie(s)" + (f" ({'; '.join(problems)})" if problems else ""))
         else:
@@ -628,7 +643,10 @@ def handle_tv_completion(state: State, t: dict, rec: dict) -> None:
         return
     if time.time() - rec["completed"] < RADARR_GRACE:
         return
-    n, problems = sonarr_import(t["content_path"], rec["seriesId"], h, "copy")
+    try:
+        n, problems = sonarr_import(t["content_path"], rec["seriesId"], h, "copy")
+    except StillImporting as e:
+        n, problems = 0, [str(e)]
     if n:
         finish(state, h, rec, f"imported {n} episode file(s)" + (f" ({'; '.join(problems[:3])})" if problems else ""))
     else:
@@ -661,9 +679,23 @@ def library_index() -> tuple[set, dict]:
                     st = os.lstat(path)
                 except OSError:
                     continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue  # a symlink (even to the torrent's own file) or a pipe is no copy of anything
                 inodes.add((st.st_dev, st.st_ino))
                 by_name.setdefault((name, st.st_size), path)
     return inodes, by_name
+
+
+def same_bytes(a: str, b: str, size: int) -> bool:
+    """True if two files of `size` bytes hold the same bytes. Files over COMPARE_MAX are not read (that would
+    stall the loop for minutes) and count as different, as does a file that cannot be read: on doubt the
+    torrent's copy is kept."""
+    if size > COMPARE_MAX:
+        return False
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
 
 
 def without_library_copy(t: dict, library: tuple[set, dict]) -> list[str]:
@@ -677,8 +709,11 @@ def without_library_copy(t: dict, library: tuple[set, dict]) -> list[str]:
             st = os.stat(path)
         except FileNotFoundError:
             continue  # never downloaded (unticked): nothing to lose
+        except OSError:
+            out.append(f["name"])  # cannot tell: keep it
+            continue
         twin = by_name.get((os.path.basename(path), st.st_size))
-        if (st.st_dev, st.st_ino) not in inodes and not (twin and filecmp.cmp(path, twin, shallow=False)):
+        if (st.st_dev, st.st_ino) not in inodes and not (twin and same_bytes(path, twin, st.st_size)):
             out.append(f["name"])
     return out
 
@@ -706,7 +741,8 @@ def enforce_seed_time(state: State) -> None:
         lost = without_library_copy(t, library)
         transmission("torrent-remove", write=True, ids=[t["hash"]], **{"delete-local-data": not lost})
         if lost:
-            state.data["kept"][t["hash"]] = {"name": t["name"], "path": t["content_path"], "files": lost, "ts": now}
+            if not DRY_RUN:
+                state.data["kept"][t["hash"]] = {"name": t["name"], "path": t["content_path"], "files": lost, "ts": now}
             state.event(f"finished seeding, removed from Transmission; its files stay in Torrents/ "
                         f"({len(lost)} not in Media): {t['name']}")
         else:
@@ -723,7 +759,8 @@ def finish(state: State, h: str, rec: dict, how: str) -> None:
 # ----------------------------------------------------------------------------- loose items (pyLoad output) and tidy
 
 def is_empty_tree(p: Path) -> bool:
-    return p.is_dir() and all(is_empty_tree(c) for c in p.iterdir())
+    """Only folders all the way down. A symlink is content, never followed."""
+    return not p.is_symlink() and p.is_dir() and all(is_empty_tree(c) for c in p.iterdir())
 
 
 def remove_empty_dirs(p: Path) -> None:
@@ -738,7 +775,10 @@ def remove_empty_dirs(p: Path) -> None:
 
 
 def tree_files(p: Path) -> list[Path]:
-    return [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file()]
+    """The regular files of a loose item (or the item itself). Symlinks are skipped, never followed."""
+    if p.is_symlink():
+        return []
+    return [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file() and not f.is_symlink()]
 
 
 def quiet(p: Path, now: float, secs: int = 1800) -> bool:
@@ -757,6 +797,9 @@ def import_loose_movie(state: State, p: Path) -> bool:
     files = [f for f in tree_files(p) if is_video(f.name)]
     vids = main_videos([{"name": str(f.relative_to(p.parent)), "size": f.stat().st_size} for f in files])
     if not vids:
+        return False
+    if any(f.is_symlink() for f in p.rglob("*")):  # Radarr and Sonarr scan the folder and would follow them
+        state.flag(str(p.name), f"loose download \"{p.name}\": holds symlinks, so it was not imported (moved to Files/)")
         return False
     c = classify(p.name, vids)
     if c["kind"] == "tv":
@@ -810,6 +853,9 @@ def tidy(state: State) -> None:
             continue
         try:
             import_loose_movie(state, p)
+        except StillImporting as e:
+            state.event(f"{e}: {p.name} stays in Downloads until that ends")
+            continue
         except (urllib.error.URLError, OSError) as e:
             log(f"movie check of {p.name} failed: {e!r}")
             continue
@@ -818,7 +864,7 @@ def tidy(state: State) -> None:
         stem, suffix = (p.stem, p.suffix) if p.is_file() else (p.name, "")
         dest = files_dir / p.name
         i = 2
-        while dest.exists():
+        while os.path.lexists(dest):  # a broken symlink there is still taken
             dest = files_dir / f"{stem} ({i}){suffix}"
             i += 1
         if not DRY_RUN:
@@ -827,6 +873,14 @@ def tidy(state: State) -> None:
 
 
 # ----------------------------------------------------------------------------- settings drift + report
+
+def make_library_roots(state: State) -> None:
+    """Media/Movies and Media/TV, made as this app's user. Radarr and Sonarr refuse a root folder or a new
+    movie or show whose folder does not exist, so this runs first on every tick, before any app answers."""
+    if not DRY_RUN:
+        for root in (MOVIE_ROOT, TV_ROOT):
+            os.makedirs(root, exist_ok=True)
+
 
 def fix_settings(state: State) -> None:
     fixes = []
@@ -848,9 +902,6 @@ def fix_settings(state: State) -> None:
         transmission("session-set", write=True, **bad)
         fixes.append(f"Transmission settings put back: {', '.join(bad)}")
     fixes += fix_clients("Radarr", radarr, "movieDirectory", "movieCategory", MOVIES_DL_DIR)
-    if not DRY_RUN:  # Radarr and Sonarr refuse a root folder that does not exist; made as this app's user
-        for root in (MOVIE_ROOT, TV_ROOT):
-            os.makedirs(root, exist_ok=True)
     if KEYS.get("sonarr"):
         fixes += fix_clients("Sonarr", sonarr, "tvDirectory", "tvCategory", TV_DL_DIR)
         if not any(os.path.normpath(r["path"]) == TV_ROOT for r in sonarr("GET", "/rootfolder") or []) and not DRY_RUN:
@@ -940,7 +991,9 @@ def report(state: State) -> None:
     looks = state.data["needs_look"]
     lines += [f"- {v}" for v in looks.values()] or ["Nothing. Everything was sorted."]
     lines += ["", "In Radarr, use Wanted → Manual Import (or Activity → Queue) to sort these by hand.", ""]
-    kept = state.data["kept"] = {h: k for h, k in state.data["kept"].items() if os.path.lexists(k["path"])}
+    kept = {h: k for h, k in state.data["kept"].items() if os.path.lexists(k["path"])}
+    if not DRY_RUN:
+        state.data["kept"] = kept
     if kept:
         lines += ["## Left in Torrents after seeding", "",
                   "These left Transmission, but Media has no copy of some of their files, so nothing was deleted. "
@@ -978,15 +1031,19 @@ def report(state: State) -> None:
 
 # ----------------------------------------------------------------------------- main loop
 
+SETTINGS_STEP = "Checking app settings"
+
+
 def tick(state: State, hourly: bool) -> None:
     KEYS.clear()
     KEYS.update({app: key for app, (key, _) in web.api_keys().items()})
     web.write_recyclarr_secrets(KEYS)
     problems = state.data["problems"]  # step -> its latest failure; a step that runs fine clears its entry
-    steps = [("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),
+    steps = [("Creating Media/Movies and Media/TV", make_library_roots),
+             ("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),
              ("Tidying Downloads", tidy)]
     if hourly:
-        steps += [("Checking app settings", fix_settings), ("Writing the report", report)]
+        steps += [(SETTINGS_STEP, fix_settings), ("Writing the report", report)]
     if KEYS["radarr"]:
         problems.pop("Radarr API key", None)
     else:
@@ -1014,8 +1071,8 @@ def main() -> None:
     while True:
         hourly = time.time() - last_hour >= 3600 or once
         tick(state, hourly)
-        if hourly and KEYS["radarr"]:
-            last_hour = time.time()
+        if hourly and KEYS["radarr"] and SETTINGS_STEP not in state.data["problems"]:
+            last_hour = time.time()  # a failed settings check (apps still starting) runs again next tick
         if once:
             return
         time.sleep(INTERVAL)

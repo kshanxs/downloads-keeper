@@ -42,9 +42,10 @@ Downloads/
   tells Jellyfin. If Radarr cannot do it alone within 3 minutes (packs, odd names), the keeper imports
   each file explicitly. After seeding, the torrent is removed from Transmission (by Radarr at ratio 2,
   by the keeper after 7 days, only once the library copy exists); the library copy stays. The keeper
-  deletes the torrent's own files only when `Media/` has a copy of every one of them. If a subtitle, a
-  sample or an episode was not imported, the folder stays in `Torrents/` and the report lists it under
-  "Left in Torrents after seeding".
+  deletes the torrent's own files only when `Media/` has a copy of every one of them: a hardlink, or a
+  file with the same name, size and bytes (compared up to 64 MB; a symlink in `Media/` never counts).
+  If a subtitle, a sample or an episode was not imported, the folder stays in `Torrents/` and the report
+  lists it under "Left in Torrents after seeding".
 - **TV added in Transmission:** recognised through Sonarr's parser and lookup, the show is added to
   Sonarr (monitored, but no episodes monitored and no search), the torrent moves to `Torrents/TV`, and
   Sonarr imports the episodes by hardlink into `Media/TV/Show (Year) [tvdbid-N]/`. The same 3-minute
@@ -53,6 +54,9 @@ Downloads/
   tell Jellyfin. The keeper leaves these alone.
 - **pyLoad:** it saves to the top of Downloads. Once a loose item there has not changed for 30 minutes,
   a movie or show is moved into the library through Radarr or Sonarr and anything else moves into `Files/`.
+  While Radarr or Sonarr is still importing it (more than 10 minutes), the item stays where it is. An item
+  holding symlinks is never imported, since Radarr and Sonarr would follow them: it moves into `Files/`
+  as it is and the report says so.
 - **Added in qBittorrent:** never touched. Other torrents in Transmission (music, software, unknown)
   stay where they are.
 
@@ -61,9 +65,11 @@ Sort it in Radarr → Wanted → Manual Import. The keeper never deletes your fi
 folders, and anything left next to an imported pyLoad download (an nfo, your notes, photos) moves into
 `Files/`.
 
-Every hour it also puts drifted settings back: qBittorrent and Transmission folders, Transmission's
-seeding ratio, Radarr's and Sonarr's root folders (creating `Media/Movies` and `Media/TV` when they are
-missing), and Radarr and Sonarr downloading through Transmission (qBittorrent disabled there). Umbrel's
+`Media/Movies` and `Media/TV` are created whenever they are missing, before anything else runs. Every
+hour it also puts drifted settings back: qBittorrent and Transmission folders, Transmission's seeding
+ratio, Radarr's and Sonarr's root folders, and Radarr and Sonarr downloading through Transmission
+(qBittorrent disabled there). When an app does not answer yet (right after the Umbrel starts), this check
+runs again a minute later instead of an hour later. Umbrel's
 media-app set-up can reset these when an app is reinstalled. With Prowlarr it notes once each time an
 indexer proxy such as FlareSolverr appears (Umbrel's Prowlarr app ships one, and an update brings it
 back), and with a Jellyfin key it warns when a Jellyfin library points at all of Downloads.
@@ -132,7 +138,8 @@ Everything lives in the app's data folder (`~/umbrel/app-data/kshan-downloads-ke
 ## Settings for advanced use
 
 Environment variables at the top of `keeper.py` change the interval, seeding limits, quality profile
-names and service addresses. `DRY_RUN=1` logs what it would do without changing anything. On Umbrel they
+names and service addresses. `DRY_RUN=1` logs what it would do without changing anything; it saves no state, so the page shows no
+runs and a later real run starts fresh. On Umbrel they
 go in the app's `docker-compose.yml`.
 
 ## Development
