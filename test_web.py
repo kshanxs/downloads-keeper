@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -69,6 +70,18 @@ class Form(unittest.TestCase):
                          ("me", "longenough"))
         self.assertTrue(web.apply_form({"remote_user": ["me"], "remote_password": ["short"]}, {}, "")[2])
         self.assertTrue(web.apply_form({"remote_user": ["a:b"], "remote_password": ["longenough"]}, {}, "")[2])
+
+    def test_password_is_at_most_256_bytes(self):
+        self.assertEqual(web.apply_form({"remote_user": ["me"], "remote_password": ["é" * 128]}, {}, "")[1:],
+                         (("me", "é" * 128), []))
+        for password in ("x" * 257, "é" * 129, "x" * 65000):
+            login, errors = web.apply_form({"remote_user": ["me"], "remote_password": [password]}, {}, "")[1:]
+            self.assertEqual((login, len(errors)), (None, 1))
+
+    def test_hash_refuses_a_password_over_256_bytes(self):
+        with self.assertRaises(ValueError):
+            web.sha256_crypt("x" * 257)
+        self.assertTrue(web.sha256_crypt("x" * 256).startswith("$5$"))
 
     def test_renaming_without_password_is_an_error_but_same_name_is_fine(self):
         self.assertTrue(web.apply_form({"remote_user": ["new"]}, {}, "old")[2])
@@ -141,9 +154,8 @@ class Files(DataDir):
 class Server(DataDir):
     def setUp(self):
         super().setUp()
-        self.report = Path(web.DATA) / "report.md"
-        self.report.write_text("## Needs a look\n\n- nothing\n")
-        self.server = web.serve(self.report, port=0)
+        web.REPORT_FILE.write_text("## Needs a look\n\n- nothing\n")
+        self.server = web.serve(port=0)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def tearDown(self):
@@ -188,6 +200,45 @@ class Server(DataDir):
     def test_cross_site_post_is_refused(self):
         self.assertEqual(self.post(f"radarr={KEY}", site="cross-site")[0], 403)
         self.assertFalse(web.KEYS_FILE.exists())
+
+    def test_a_huge_password_is_refused_quickly(self):
+        start = time.monotonic()
+        status, _, body = self.post("remote_user=phone&remote_password=" + "x" * 65000)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(status, 400)
+        self.assertIn("256", body)
+        self.assertEqual(web.HTPASSWD.read_text(), "")
+
+    def test_the_page_shows_the_apps_own_report_not_the_one_in_downloads(self):
+        downloads = Path(tempfile.mkdtemp(prefix="keeper-downloads-"))
+        self.addCleanup(shutil.rmtree, downloads, True)
+        web.KEYS_FILE.write_text(json.dumps({"radarr": KEY}))
+        (downloads / "Keeper report.md").symlink_to(web.KEYS_FILE)
+        with mock.patch.object(keeper, "DOWNLOADS", downloads), \
+                mock.patch.object(keeper, "REPORT", downloads / "Keeper report.md"):
+            keeper.report(keeper.State(web.STATE_FILE))
+        (downloads / "Keeper report.md").write_text(f"## Planted\n\n- {KEY}\n")
+        with urllib.request.urlopen(self.url + "/") as r:
+            body = r.read().decode()
+        self.assertIn("<h3>Recent activity</h3>", body)
+        self.assertNotIn("Planted", body)
+        self.assertNotIn(KEY, body)
+
+
+class ReportInDownloads(DataDir):
+    def test_a_symlink_there_is_replaced_never_followed(self):
+        downloads = Path(tempfile.mkdtemp(prefix="keeper-downloads-"))
+        self.addCleanup(shutil.rmtree, downloads, True)
+        web.KEYS_FILE.write_text(json.dumps({"radarr": KEY}))
+        link = downloads / "Keeper report.md"
+        link.symlink_to(web.KEYS_FILE)
+        with mock.patch.object(keeper, "DOWNLOADS", downloads), mock.patch.object(keeper, "REPORT", link):
+            keeper.report(keeper.State(web.STATE_FILE))
+        self.assertEqual(json.loads(web.KEYS_FILE.read_text()), {"radarr": KEY})
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(link.read_text().startswith("# Downloads keeper report"))
+        self.assertEqual(stat.S_IMODE(link.stat().st_mode), 0o644)
+        self.assertEqual([p.name for p in downloads.iterdir()], ["Keeper report.md"])  # no temporary file left
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -234,6 +285,23 @@ class Tick(DataDir):
         web.STATE_FILE.write_text(json.dumps({"problems": ["old list"], "events": [[1, "kept"]]}))
         state = keeper.State(web.STATE_FILE)
         self.assertEqual((state.data["problems"], state.data["events"]), ({}, [[1, "kept"]]))
+
+    def test_a_state_that_is_not_an_object_is_set_aside_and_reported(self):
+        downloads = Path(tempfile.mkdtemp(prefix="keeper-downloads-"))
+        self.addCleanup(shutil.rmtree, downloads, True)
+        for text in ("null", "[[\"torrents\", 1]]", "{not json"):
+            with self.subTest(text=text):
+                for old in web.DATA.glob("state.json*"):
+                    old.unlink()
+                web.STATE_FILE.write_text(text)
+                state = keeper.State(web.STATE_FILE)
+                self.assertEqual((state.data["torrents"], state.data["problems"]), ({}, {}))
+                bad = list(web.DATA.glob("state.json.bad-*"))
+                self.assertEqual([b.read_text() for b in bad], [text])
+                with mock.patch.object(keeper, "DOWNLOADS", downloads), \
+                        mock.patch.object(keeper, "REPORT", downloads / "Keeper report.md"):
+                    keeper.report(state)
+                self.assertIn(bad[0].name, web.REPORT_FILE.read_text())
 
 
 class IndexerProxy(DataDir):

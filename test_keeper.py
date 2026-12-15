@@ -1,14 +1,19 @@
 """Unit tests for the pure parts of keeper.py: python3 -m unittest -v"""
 
 import os
+import shutil
 import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="keeper-test-")  # never the real data folder
 import keeper  # noqa: E402
+import web  # noqa: E402
 
 GB = 1024**3
+KEY = "0123456789abcdef0123456789abcdef"
 
 
 class TV(unittest.TestCase):
@@ -149,6 +154,161 @@ class Quiet(unittest.TestCase):
             os.utime(f, None)  # touched just now
             os.utime(pkg, (old, old))
             self.assertFalse(keeper.quiet(pkg, time.time()))
+
+
+class Downloads(unittest.TestCase):
+    """A throwaway Downloads folder (with the library inside it) and an empty data folder."""
+
+    def setUp(self):
+        shutil.rmtree(web.DATA, ignore_errors=True)
+        web.setup()
+        self.dl = Path(tempfile.mkdtemp(prefix="keeper-downloads-"))
+        self.addCleanup(shutil.rmtree, self.dl, True)
+        for name, value in {"DOWNLOADS": self.dl, "REPORT": self.dl / "Keeper report.md",
+                            "MOVIE_ROOT": str(self.dl / "Media" / "Movies"),
+                            "TV_ROOT": str(self.dl / "Media" / "TV")}.items():
+            patch = mock.patch.object(keeper, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.state = keeper.State(web.STATE_FILE)
+
+
+class SeedingDone(Downloads):
+    """A torrent that finished seeding leaves Transmission; its data goes only if Media has every file."""
+
+    def torrent(self, files: dict[str, int], in_library: set[str]) -> dict:
+        folder = self.dl / "Torrents" / "Movies" / "Pack"
+        library = self.dl / "Media" / "Movies" / "Pack (2020)"
+        folder.mkdir(parents=True)
+        library.mkdir(parents=True)
+        for name in files:
+            (folder / name).write_text(name)
+            if name in in_library:
+                os.link(folder / name, library / f"renamed {name}")
+        self.state.data["torrents"]["abc"] = {"name": "Pack", "status": "done"}
+        return {"hash": "abc", "name": "Pack", "save_path": str(folder.parent), "content_path": str(folder),
+                "category": "radarr", "progress": 1, "busy": False, "stopped": True, "ratio": 2.5, "done_at": 1,
+                "files": [{"name": f"Pack/{name}", "size": size} for name, size in files.items()]}
+
+    def removals(self, t: dict) -> list:
+        calls = []
+        with mock.patch.object(keeper, "torrents", return_value=[t]), \
+                mock.patch.object(keeper, "transmission", side_effect=lambda m, write=False, **a: calls.append((m, a)) or {}):
+            keeper.enforce_seed_time(self.state)
+        return calls
+
+    def test_an_unimported_subtitle_keeps_the_data(self):
+        t = self.torrent({"movie.mkv": 5 * GB, "movie.en.srt": 50_000}, in_library={"movie.mkv"})
+        self.assertEqual(self.removals(t), [("torrent-remove", {"ids": ["abc"], "delete-local-data": False})])
+        keeper.report(self.state)
+        report = keeper.REPORT.read_text()
+        self.assertIn("Torrents/Movies/Pack", report)
+        self.assertIn("movie.en.srt", report)
+
+    def test_a_smaller_episode_without_a_library_copy_keeps_the_data(self):
+        t = self.torrent({"Show.S01E01.mkv": 2 * GB, "Show.S01E02.mkv": 150 * 1024**2},
+                         in_library={"Show.S01E01.mkv"})
+        self.assertEqual(self.removals(t), [("torrent-remove", {"ids": ["abc"], "delete-local-data": False})])
+
+    def test_data_is_deleted_when_media_has_every_file(self):
+        t = self.torrent({"movie.mkv": 5 * GB, "movie.en.srt": 50_000}, in_library={"movie.mkv", "movie.en.srt"})
+        self.assertEqual(self.removals(t), [("torrent-remove", {"ids": ["abc"], "delete-local-data": True})])
+        keeper.report(self.state)
+        self.assertNotIn("Torrents/Movies/Pack", keeper.REPORT.read_text())
+
+    def test_a_copy_with_the_same_name_and_bytes_counts(self):
+        t = self.torrent({"movie.mkv": 5 * GB, "cover.jpg": 2000}, in_library={"movie.mkv"})
+        shutil.copy(Path(t["content_path"]) / "cover.jpg", self.dl / "Media" / "Movies" / "Pack (2020)" / "cover.jpg")
+        self.assertEqual(self.removals(t), [("torrent-remove", {"ids": ["abc"], "delete-local-data": True})])
+
+    def test_not_in_the_library_yet_stays_in_transmission(self):
+        t = self.torrent({"movie.mkv": 5 * GB}, in_library=set())
+        self.assertEqual(self.removals(t), [])
+
+
+class LooseLeftovers(Downloads):
+    """After a pyLoad download is imported, what Radarr or Sonarr left behind moves to Files/, never deleted."""
+
+    def setUp(self):
+        super().setUp()
+        for patch in (mock.patch.object(keeper, "MIN_VIDEO", 1), mock.patch.object(keeper, "qbit", return_value=[]),
+                      mock.patch.object(keeper, "torrents", return_value=[])):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def download(self, name: str, files: list[str]) -> Path:
+        folder = self.dl / name
+        for rel in files:
+            if rel.endswith("/"):
+                (folder / rel).mkdir(parents=True, exist_ok=True)
+                continue
+            (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+            (folder / rel).write_text(f"my own {rel}")
+        old = time.time() - 3600
+        for p in [folder, *folder.rglob("*")]:
+            os.utime(p, (old, old))
+        return folder
+
+    def imported(self, video: Path):
+        """What a successful import does: Radarr or Sonarr moves the video out."""
+        def run(*args, **kwargs):
+            video.unlink()
+            return 1, []
+        return run
+
+    def test_a_personal_note_next_to_a_movie_moves_to_files(self):
+        folder = self.download("Movie.2020.1080p", ["movie.mkv", "notes.txt", "Subs/"])
+        (self.dl / "Files" / "Movie.2020.1080p").mkdir(parents=True)  # an older item with the same name
+        movie = {"tmdbId": 1, "title": "Movie", "year": 2020, "id": 7}
+        with mock.patch.object(keeper, "classify", return_value={"kind": "movie", "why": "",
+                                                                 "files": {"Movie.2020.1080p/movie.mkv": movie}}), \
+                mock.patch.object(keeper, "manual_import", side_effect=self.imported(folder / "movie.mkv")):
+            keeper.tidy(self.state)
+        self.assertFalse(folder.exists())
+        self.assertEqual((self.dl / "Files" / "Movie.2020.1080p (2)" / "notes.txt").read_text(), "my own notes.txt")
+        self.assertFalse((self.dl / "Files" / "Movie.2020.1080p (2)" / "Subs").exists())
+
+    def test_photos_next_to_episodes_move_to_files(self):
+        folder = self.download("Show.S01.1080p", ["Show.S01E01.mkv", "Photos/beach.jpg"])
+        show = {"tvdbId": 1, "title": "Show", "year": 2020, "id": 3}
+        with mock.patch.object(keeper, "classify", return_value={"kind": "tv", "why": "", "files": {}, "series": show}), \
+                mock.patch.object(keeper, "sonarr_import", side_effect=self.imported(folder / "Show.S01E01.mkv")):
+            keeper.tidy(self.state)
+        self.assertEqual((self.dl / "Files" / "Show.S01.1080p" / "Photos" / "beach.jpg").read_text(),
+                         "my own Photos/beach.jpg")
+
+    def test_a_folder_left_empty_is_removed(self):
+        folder = self.download("Movie.2021", ["movie.mkv", "Subs/"])
+        movie = {"tmdbId": 2, "title": "Movie", "year": 2021, "id": 8}
+        with mock.patch.object(keeper, "classify", return_value={"kind": "movie", "why": "",
+                                                                 "files": {"Movie.2021/movie.mkv": movie}}), \
+                mock.patch.object(keeper, "manual_import", side_effect=self.imported(folder / "movie.mkv")):
+            keeper.tidy(self.state)
+        self.assertFalse(folder.exists())
+        self.assertEqual(list((self.dl / "Files").iterdir()), [])
+
+
+class LibraryRoots(Downloads):
+    def test_roots_exist_before_radarr_and_sonarr_are_given_them(self):
+        exists_when_added = {}
+
+        def arr(app):
+            def call(method, path, body=None, **params):
+                if (method, path) == ("POST", "/rootfolder"):
+                    exists_when_added[app] = os.path.isdir(body["path"])
+                    return {}
+                return []
+            return call
+
+        with mock.patch.dict(keeper.KEYS, {"sonarr": KEY}, clear=True), mock.patch.object(keeper, "QBIT", ""), \
+                mock.patch.object(keeper, "radarr", side_effect=arr("radarr")), \
+                mock.patch.object(keeper, "sonarr", side_effect=arr("sonarr")), \
+                mock.patch.object(keeper, "transmission", return_value={}), \
+                mock.patch.object(keeper, "fix_clients", return_value=[]):
+            keeper.fix_settings(self.state)
+        self.assertEqual(exists_when_added, {"radarr": True, "sonarr": True})
+        for root in (keeper.MOVIE_ROOT, keeper.TV_ROOT):
+            self.assertEqual(os.stat(root).st_uid, os.getuid())
 
 
 if __name__ == "__main__":
