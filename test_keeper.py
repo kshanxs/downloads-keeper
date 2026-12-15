@@ -15,6 +15,47 @@ import web  # noqa: E402
 
 GB = 1024**3
 KEY = "0123456789abcdef0123456789abcdef"
+HOURLY = ("Checking app settings", "Writing the report")  # every hourly step, due now
+
+
+class Clock:
+    """The keeper's time.time and time.sleep: sleeping moves this clock, so a test can measure how long a run
+    would take without waiting."""
+
+    def __init__(self, test: unittest.TestCase):
+        self.now = time.time()
+        for name in ("time", "sleep"):
+            patch = mock.patch.object(keeper.time, name, getattr(self, name))
+            patch.start()
+            test.addCleanup(patch.stop)
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, secs: float) -> None:
+        self.now += secs
+
+
+class FakeArr:
+    """Radarr or Sonarr offering `items` for a manual import. Every ManualImport command it was given is at
+    `status`; a movie has its file once the import completed."""
+
+    def __init__(self, items: list[dict], status: str = "started"):
+        self.items, self.status, self.posted = items, status, []
+
+    def __call__(self, method, path, body=None, **params):
+        if path == "/manualimport":
+            return self.items
+        if (method, path) == ("POST", "/command"):
+            self.posted.append(body)
+            return {"id": len(self.posted)}
+        if path.startswith("/command/"):
+            return {"status": self.status, "message": "Radarr said no" if self.status == "failed" else ""}
+        if path.startswith("/movie/"):
+            return {"hasFile": self.status == "completed"}
+        if path == "/history":
+            return {"records": []}
+        return {}
 
 
 class TV(unittest.TestCase):
@@ -300,7 +341,8 @@ class Stop(Exception):
 
 
 def found_keys(*apps: str):
-    return mock.patch.object(web, "api_keys", return_value={app: (KEY, "found") for app in apps})
+    return mock.patch.object(web, "api_keys", return_value={app: (KEY, "found") if app in apps else ("", "")
+                                                            for app in web.APPS})
 
 
 class LibraryRoots(Downloads):
@@ -320,7 +362,7 @@ class LibraryRoots(Downloads):
                 mock.patch.object(keeper, "radarr", side_effect=arr("radarr")), \
                 mock.patch.object(keeper, "sonarr", side_effect=arr("sonarr")), \
                 mock.patch.object(keeper, "transmission", return_value={}):
-            keeper.tick(self.state, hourly=True)
+            keeper.tick(self.state, hourly=HOURLY)
         self.assertEqual(exists_when_added, {"radarr": True, "sonarr": True})
         for root in (keeper.MOVIE_ROOT, keeper.TV_ROOT):
             self.assertEqual(os.stat(root).st_uid, os.getuid())
@@ -330,13 +372,21 @@ class LibraryRoots(Downloads):
         with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr", "sonarr"), \
                 mock.patch.object(keeper, "QBIT", ""), mock.patch.object(keeper, "transmission", side_effect=down), \
                 mock.patch.object(keeper, "radarr", side_effect=down), mock.patch.object(keeper, "sonarr", side_effect=down):
-            keeper.tick(self.state, hourly=True)
+            keeper.tick(self.state, hourly=HOURLY)
         self.assertTrue(os.path.isdir(keeper.MOVIE_ROOT))
         self.assertTrue(os.path.isdir(keeper.TV_ROOT))
 
+    def test_roots_are_made_without_a_radarr_key(self):
+        with mock.patch.dict(keeper.KEYS, clear=True), found_keys():
+            keeper.tick(self.state, hourly=HOURLY)
+        self.assertTrue(os.path.isdir(keeper.MOVIE_ROOT))
+        self.assertTrue(os.path.isdir(keeper.TV_ROOT))
+        self.assertIn("Radarr API key", self.state.data["problems"])
+
     def test_the_settings_check_runs_again_next_tick_until_it_works(self):
-        """Transmission does not answer the first tick: the settings check (which gives Radarr its root folder)
-        runs again on the next tick, not an hour later, and once it worked it waits for the hour."""
+        """Transmission does not answer the first tick: Radarr is still checked (and given its root folder),
+        and the settings check runs again on the next tick, not an hour later. Once it worked it waits for the
+        hour. (This fake Radarr never keeps a root folder, so each check adds it again.)"""
         tick, roots_added = [0], []
 
         def sleep(_):
@@ -362,7 +412,7 @@ class LibraryRoots(Downloads):
                 mock.patch.object(keeper, "radarr", side_effect=radarr):
             with self.assertRaises(Stop):
                 keeper.main()
-        self.assertEqual(roots_added, [1])
+        self.assertEqual(roots_added, [0, 1])
 
 
 def fake_arr(items: list[dict], handed: list | None = None, status: str = "started"):
@@ -411,20 +461,211 @@ class SlowImport(Loose):
         self.assertTrue((folder / "Show.S01E01.mkv").exists())
         self.assertEqual(list((self.dl / "Files").iterdir()), [])
 
-    def test_a_torrent_is_not_called_sorted_while_sonarr_imports(self):
-        folder = self.dl / "Torrents" / "TV" / "Show.S01.1080p"
+
+class ImportInFlight(Loose):
+    """A ManualImport is asked for once and followed on later runs, which never wait for it: a slow import must
+    not hold up unticking, sorting, seeding limits, settings or the report."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock(self)
+
+    def runs(self, step, n: int) -> list[float]:
+        """Runs `step` n times a minute apart. Returns how long each run took on the keeper's clock."""
+        lengths = []
+        for _ in range(n):
+            start = self.clock.now
+            step(self.state)
+            lengths.append(self.clock.now - start)
+            self.clock.now += 60
+        return lengths
+
+    def loose_movie(self):
+        folder = self.download("Movie.2020.1080p", ["movie.mkv", "notes.txt"])
+        movie = {"tmdbId": 1, "title": "Movie", "year": 2020, "id": 7}
+        classify = mock.patch.object(keeper, "classify", return_value={
+            "kind": "movie", "why": "", "files": {"Movie.2020.1080p/movie.mkv": movie}})
+        return folder, classify, FakeArr([{"path": str(folder / "movie.mkv")}])
+
+    def torrent(self, kind: str) -> tuple[dict, dict]:
+        folder = self.dl / "Torrents" / ("Movies" if kind == "movie" else "TV") / "Release.1080p"
         folder.mkdir(parents=True)
-        (folder / "Show.S01E01.mkv").write_text("x")
-        rec = self.state.data["torrents"]["abc"] = {"name": "Show.S01.1080p", "status": "tv", "seriesId": 3,
-                                                    "completed": 1}
-        t = {"hash": "abc", "name": "Show.S01.1080p", "save_path": str(folder.parent), "content_path": str(folder),
-             "category": "tv-sonarr", "progress": 1, "busy": False, "files": []}
-        items = [{"path": str(folder / "Show.S01E01.mkv"), "episodes": [{"id": 11}]}]
+        (folder / "video.mkv").write_text("x")
+        rec = {"name": "Release.1080p", "status": kind, "completed": 1}
+        if kind == "movie":
+            rec["files"] = {"Release.1080p/video.mkv": {"movieId": 7, "tmdbId": 1, "title": "Movie", "year": 2020}}
+        else:
+            rec["seriesId"] = 3
+        self.state.data["torrents"]["abc"] = rec
+        t = {"hash": "abc", "name": "Release.1080p", "save_path": str(folder.parent), "content_path": str(folder),
+             "category": "radarr" if kind == "movie" else "tv-sonarr", "progress": 1, "busy": False,
+             "files": [{"name": "Release.1080p/video.mkv", "size": 5 * GB}]}
+        return t, rec
+
+    def test_a_slow_loose_import_is_asked_for_once_and_never_waited_for(self):
+        folder, classify, radarr = self.loose_movie()
+        with classify, mock.patch.object(keeper, "radarr", side_effect=radarr):
+            lengths = self.runs(keeper.tidy, 15)
+            self.assertLessEqual(max(lengths), 5)
+            self.assertEqual(len(radarr.posted), 1)
+            self.assertTrue((folder / "movie.mkv").exists())
+            self.assertEqual(list((self.dl / "Files").iterdir()), [])
+            self.assertIn("still importing", self.state.data["needs_look"]["Movie.2020.1080p"])
+            (folder / "movie.mkv").unlink()  # Radarr moved it into Media
+            radarr.status = "completed"
+            self.runs(keeper.tidy, 1)
+        self.assertEqual(len(radarr.posted), 1)
+        self.assertFalse(folder.exists())
+        self.assertEqual((self.dl / "Files" / "Movie.2020.1080p" / "notes.txt").read_text(), "my own notes.txt")
+        self.assertNotIn("Movie.2020.1080p", self.state.data["needs_look"])
+
+    def test_a_failed_loose_import_leaves_the_folder_and_says_so(self):
+        folder, classify, radarr = self.loose_movie()
+        radarr.status = "failed"
+        with classify, mock.patch.object(keeper, "radarr", side_effect=radarr):
+            self.runs(keeper.tidy, 3)
+        self.assertEqual(len(radarr.posted), 1)
+        self.assertTrue((folder / "movie.mkv").exists())
+        self.assertEqual(list((self.dl / "Files").iterdir()), [])
+        self.assertIn("Radarr said no", self.state.data["needs_look"]["Movie.2020.1080p"])
+
+    def test_a_slow_movie_torrent_import_is_asked_for_once_and_never_waited_for(self):
+        t, rec = self.torrent("movie")
+        radarr = FakeArr([{"path": os.path.join(t["content_path"], "video.mkv")}])
+        with mock.patch.object(keeper, "torrents", return_value=[t]), \
+                mock.patch.object(keeper, "radarr", side_effect=radarr):
+            lengths = self.runs(keeper.handle_torrents, 5)
+            self.assertLessEqual(max(lengths), 5)
+            self.assertEqual((len(radarr.posted), rec["status"]), (1, "movie"))
+            radarr.status = "completed"
+            self.runs(keeper.handle_torrents, 1)
+        self.assertEqual((len(radarr.posted), rec["status"]), (1, "done"))
+
+    def test_a_torrent_still_importing_is_not_done_and_its_note_clears_when_it_is(self):
+        t, rec = self.torrent("tv")
+        sonarr = FakeArr([{"path": os.path.join(t["content_path"], "video.mkv"), "episodes": [{"id": 11}]}])
         with mock.patch.dict(keeper.KEYS, {"sonarr": KEY}), mock.patch.object(keeper, "torrents", return_value=[t]), \
-                mock.patch.object(keeper, "sonarr", side_effect=fake_arr(items)):
+                mock.patch.object(keeper, "sonarr", side_effect=sonarr):
+            lengths = self.runs(keeper.handle_torrents, 15)
+            self.assertLessEqual(max(lengths), 5)
+            self.assertEqual(len(sonarr.posted), 1)
+            self.assertNotEqual(rec["status"], "done")
+            self.assertNotIn("tries", rec)
+            self.assertIn("still importing", self.state.data["needs_look"]["abc"])
+            sonarr.status = "completed"
+            self.runs(keeper.handle_torrents, 1)
+        self.assertEqual(rec["status"], "done")
+        self.assertNotIn("abc", self.state.data["needs_look"])
+
+
+class BusyTorrents(Loose):
+    """A loose item holding a torrent's data, or the folder a torrent saves into, is never touched."""
+
+    def test_a_torrent_saving_deeper_keeps_its_top_folder(self):
+        games = self.download("Games", ["Sub/Game.Name/game.bin", "Sub/Game.Name/intro.mkv"])
+        music = self.download("Music", ["Album/track.flac"])
+        transmission = {"hash": "abc", "name": "Game.Name", "save_path": str(games / "Sub"),
+                        "content_path": str(games / "Sub" / "Game.Name")}
+        qbittorrent = {"save_path": str(music), "content_path": str(music / "Album")}
+        with mock.patch.object(keeper, "torrents", return_value=[transmission]), \
+                mock.patch.object(keeper, "qbit", return_value=[qbittorrent]), \
+                mock.patch.object(keeper, "classify", return_value={"kind": "other", "files": {}, "why": ""}):
+            keeper.tidy(self.state)
+        self.assertTrue((games / "Sub" / "Game.Name" / "intro.mkv").exists())
+        self.assertTrue((music / "Album" / "track.flac").exists())
+        self.assertEqual(list((self.dl / "Files").iterdir()), [])
+
+    def test_a_torrent_saving_at_the_top_of_downloads_holds_only_its_own_data(self):
+        self.download("Seeding.Album", ["track.flac"])
+        (self.dl / "notes.txt").write_text("mine")
+        os.utime(self.dl / "notes.txt", (time.time() - 3600,) * 2)
+        qbittorrent = {"save_path": str(self.dl), "content_path": str(self.dl / "Seeding.Album")}
+        with mock.patch.object(keeper, "qbit", return_value=[qbittorrent]):
+            keeper.tidy(self.state)
+        self.assertTrue((self.dl / "Seeding.Album" / "track.flac").exists())
+        self.assertEqual((self.dl / "Files" / "notes.txt").read_text(), "mine")
+
+
+class OneBadItem(Loose):
+    """One torrent or loose item that fails is listed under Needs a look, and the others are still handled."""
+
+    def test_a_failing_torrent_does_not_stop_the_next(self):
+        bad = {"hash": "bad", "name": "Bad.Release", "category": "", "wanted": [1],
+               "files": [{"name": "Bad.Release/video.mkv", "size": 5 * GB}]}
+        good = {"hash": "good", "name": "Good.Release", "category": "", "wanted": [1, 1],
+                "files": [{"name": "Good.Release/setup.exe", "size": 10}, {"name": "Good.Release/readme.txt", "size": 10}]}
+        other = {"kind": "other", "files": {}, "why": "not a movie"}
+
+        def classify(name, videos):
+            if name == "Bad.Release":
+                raise IndexError("list index out of range")
+            return other
+
+        unticked = []
+        with mock.patch.object(keeper, "torrents", return_value=[bad, good]), \
+                mock.patch.object(keeper, "classify", side_effect=classify), \
+                mock.patch.object(keeper, "transmission",
+                                  side_effect=lambda m, write=False, **a: unticked.append(a.get("ids")) or {}):
             keeper.handle_torrents(self.state)
-        self.assertNotEqual(rec["status"], "done")
-        self.assertIn("still importing", self.state.data["needs_look"]["abc"])
+            self.assertEqual(unticked, [["good"]])
+            self.assertEqual(self.state.data["torrents"]["good"]["status"], "other")
+            self.assertTrue(any("Bad.Release" in v and "IndexError" in v for v in self.state.data["needs_look"].values()))
+            with mock.patch.object(keeper, "classify", return_value=other):
+                keeper.handle_torrents(self.state)
+        self.assertEqual(self.state.data["torrents"]["bad"]["status"], "other")
+        self.assertEqual(self.state.data["needs_look"], {})
+
+    def test_a_failing_loose_item_does_not_stop_the_next(self):
+        self.download("Bad.Movie.2020", ["movie.mkv"])
+        (self.dl / "notes.txt").write_text("mine")
+        os.utime(self.dl / "notes.txt", (time.time() - 3600,) * 2)
+        with mock.patch.object(keeper, "classify", side_effect=IndexError("list index out of range")):
+            keeper.tidy(self.state)
+        self.assertEqual((self.dl / "Files" / "notes.txt").read_text(), "mine")
+        self.assertTrue((self.dl / "Bad.Movie.2020" / "movie.mkv").exists())
+        self.assertTrue(any("Bad.Movie.2020" in v and "IndexError" in v for v in self.state.data["needs_look"].values()))
+
+
+class Settings(Downloads):
+    def test_one_unreachable_app_does_not_skip_the_others(self):
+        down = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        roots = []
+
+        def radarr(method, path, body=None, **params):
+            if (method, path) == ("POST", "/rootfolder"):
+                roots.append(body["path"])
+            return {} if method == "POST" else []
+
+        with mock.patch.dict(keeper.KEYS, {"radarr": KEY, "sonarr": KEY}, clear=True), mock.patch.object(keeper, "QBIT", ""), \
+                mock.patch.object(keeper, "transmission", side_effect=down), \
+                mock.patch.object(keeper, "sonarr", side_effect=down), \
+                mock.patch.object(keeper, "radarr", side_effect=radarr):
+            with self.assertRaises(Exception) as failed:
+                keeper.fix_settings(self.state)
+        self.assertEqual(roots, [keeper.MOVIE_ROOT])
+        self.assertIn("Transmission", str(failed.exception))
+        self.assertIn("Sonarr", str(failed.exception))
+
+    def test_the_report_waits_its_hour_while_the_settings_check_fails(self):
+        clock, runs = Clock(self), [0]
+
+        def sleep(secs):
+            runs[0] += 1
+            clock.now += secs
+            if runs[0] == 62:  # 61 minutes
+                raise Stop
+
+        with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr"), \
+                mock.patch.object(web, "setup"), mock.patch.object(web, "serve"), \
+                mock.patch.object(keeper.sys, "argv", ["keeper.py"]), \
+                mock.patch.object(keeper.time, "sleep", side_effect=sleep), \
+                mock.patch.object(keeper, "handle_torrents"), mock.patch.object(keeper, "enforce_seed_time"), \
+                mock.patch.object(keeper, "tidy"), mock.patch.object(keeper, "report") as report, \
+                mock.patch.object(keeper, "fix_settings", side_effect=OSError("Transmission down")) as fix:
+            with self.assertRaises(Stop):
+                keeper.main()
+        self.assertEqual(fix.call_count, 62)
+        self.assertEqual(report.call_count, 2)
 
 
 class Symlinks(Loose):
@@ -481,6 +722,24 @@ class Symlinks(Loose):
         keeper.tidy(self.state)
         self.assertTrue((self.dl / "Files" / "notes.txt").is_symlink())
         self.assertEqual((self.dl / "Files" / "notes (2).txt").read_text(), "mine")
+
+    def test_a_broken_symlink_at_the_top_moves_to_files(self):
+        link = self.dl / "old link"
+        os.symlink(self.dl / "gone", link)
+        self.old(link)
+        keeper.tidy(self.state)
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue((self.dl / "Files" / "old link").is_symlink())
+
+    def test_a_folder_whose_only_videos_are_symlinks_gets_a_note(self):
+        secret = self.outside()
+        folder = self.download("Movie.2020.1080p", ["notes.txt"])
+        os.symlink(secret, folder / "movie.mkv")
+        self.old(folder / "movie.mkv", folder)
+        keeper.tidy(self.state)
+        self.assertIn("symlink", self.state.data["needs_look"]["Movie.2020.1080p"])
+        self.assertTrue((self.dl / "Files" / "Movie.2020.1080p" / "movie.mkv").is_symlink())
+        self.assertEqual(secret.read_text(), "not yours")
 
     def test_an_app_folder_holding_only_a_symlink_is_not_empty(self):
         empty_elsewhere = Path(tempfile.mkdtemp(prefix="keeper-outside-"))

@@ -1,5 +1,6 @@
 """Tests for the page, settings and Recyclarr files (web.py) and the keeper's run status: python3 -m unittest -v"""
 
+import http.client
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import keeper  # noqa: E402
 import web  # noqa: E402
 
 KEY = "0123456789abcdef0123456789abcdef"
+HOURLY = ("Checking app settings", "Writing the report")  # every hourly step, due now
 
 
 class DataDir(unittest.TestCase):
@@ -264,7 +266,7 @@ class Tick(DataDir):
         state = keeper.State(web.STATE_FILE)
         with mock.patch.dict(os.environ, {"RADARR_KEY": "", "FOUND_RADARR_KEY": ""}), \
                 mock.patch.object(keeper, "handle_torrents") as handle:
-            keeper.tick(state, hourly=True)
+            keeper.tick(state, hourly=HOURLY)
         handle.assert_not_called()
         saved = json.loads(web.STATE_FILE.read_text())
         self.assertIn("Radarr API key", saved["problems"])
@@ -275,7 +277,7 @@ class Tick(DataDir):
         with mock.patch.dict(os.environ, {"RADARR_KEY": "", "FOUND_RADARR_KEY": KEY}), \
                 mock.patch.object(keeper, "handle_torrents", side_effect=urllib.error.URLError("down")), \
                 mock.patch.object(keeper, "enforce_seed_time") as seed, mock.patch.object(keeper, "tidy"):
-            keeper.tick(state, hourly=False)
+            keeper.tick(state, hourly=())
         seed.assert_called_once()
         self.assertEqual(state.data["problems"], {"Sorting Transmission torrents": "URLError: <urlopen error down>"})
         self.assertEqual(keeper.KEYS["radarr"], KEY)
@@ -287,11 +289,11 @@ class Tick(DataDir):
                 mock.patch.object(keeper, "handle_torrents"), mock.patch.object(keeper, "enforce_seed_time"), \
                 mock.patch.object(keeper, "tidy"), mock.patch.object(keeper, "report"), \
                 mock.patch.object(keeper, "fix_settings", side_effect=OSError("Radarr down")) as fix:
-            keeper.tick(state, hourly=True)
-            keeper.tick(state, hourly=False)
+            keeper.tick(state, hourly=HOURLY)
+            keeper.tick(state, hourly=())
             self.assertEqual(state.data["problems"], {"Checking app settings": "OSError: Radarr down"})
             fix.side_effect = None
-            keeper.tick(state, hourly=True)
+            keeper.tick(state, hourly=HOURLY)
         self.assertEqual(state.data["problems"], {})
 
     def test_state_written_by_another_version_still_loads(self):
@@ -339,6 +341,30 @@ class NoQbittorrent(unittest.TestCase):
         with mock.patch.object(keeper, "QBIT", ""), mock.patch.object(keeper, "http") as http:
             self.assertIsNone(keeper.qbit("/torrents/info"))
         http.assert_not_called()
+
+
+class BadInput(Server):
+    def post_with_length(self, length: str) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/settings")
+        conn.putheader("Content-Length", length)
+        conn.putheader("Sec-Fetch-Site", "same-origin")
+        conn.endheaders()
+        return conn.getresponse().status
+
+    def test_a_negative_or_unreadable_content_length_is_refused(self):
+        for length in ("-1", "ten"):
+            with self.subTest(length=length):
+                self.assertEqual(self.post_with_length(length), 400)
+        self.assertFalse(web.KEYS_FILE.exists())
+
+    def test_a_password_holding_a_nul_byte_is_refused(self):
+        login, errors = web.apply_form({"remote_user": ["me"], "remote_password": ["long\0enough"]}, {}, "")[1:]
+        self.assertEqual((login, len(errors)), (None, 1))
+
+    def test_a_table_of_only_a_separator_line_renders(self):
+        self.assertIn("<p>after</p>", web.markdown("## Space\n\n|---|---|\n\nafter\n"))
 
 
 if __name__ == "__main__":
