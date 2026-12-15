@@ -37,24 +37,24 @@ def state(now: float, calm: bool) -> dict:
     severance = "Severance.S02E07.1080p.WEB.H264-SuccessfulCrab"
     gladiator = "Gladiator.II.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX"
     dune = "Dune.Part.Two.2024.2160p.UHD.BluRay.x265.10bit.HDR.DTS-HD.MA.7.1-SWTYBLZ"
-    events = [
+    events = [  # newest first, as the keeper keeps them
+        ev(4 * 60, "needs_look", need="still_importing", name=nosferatu, source="loose", app="Radarr"),
         ev(12 * 60, "imported", name="Anora.2024.1080p.WEB-DL.DDP5.1.H.264", titles=["Anora (2024)"], source="torrent",
            app="Radarr", by="app"),
-        ev(4 * 60, "needs_look", need="still_importing", name=nosferatu, source="loose", app="Radarr"),
         ev(25 * 60, "unticked", name=wild, files=["Setup.exe", "Codec.Installer.msi"], count=2),
         ev(2 * H, "needs_look", need="unmatched", name=wild, source="torrent", app="Radarr",
            detail="has a year but no movie matched"),
         ev(3 * H, "movie_added", name="Anora.2024.1080p.WEB-DL.DDP5.1.H.264", titles=["Anora (2024)"]),
         ev(5 * H, "needs_look", need="import_failed", name=severance, source="loose", app="Sonarr",
            detail="Sonarr found no importable episodes"),
-        ev(2 * D, "needs_look", need="unmatched", name=gladiator, source="torrent", app="Radarr",
-           detail="has a year but no movie matched"),
         ev(6 * H, "settings", app="Transmission", keys=["seedRatioLimited", "seedRatioLimit"]),
         ev(D + H, "seed_done", name=dune, kept=3),
         ev(D + 3 * H, "imported", name="Conclave.2024.1080p.AMZN.WEB-DL", titles=["Conclave (2024)"],
            source="torrent", app="Radarr", by="keeper", count=1),
         ev(D + 5 * H, "to_files", name="Holiday photos.zip", dest="Holiday photos.zip", why="other"),
         ev(D + 8 * H, "show_added", name="Shrinking.S02E05.1080p.WEB.h264-ETHEL", title="Shrinking"),
+        ev(2 * D, "needs_look", need="unmatched", name=gladiator, source="torrent", app="Radarr",
+           detail="has a year but no movie matched"),
         ev(2 * D + 2 * H, "imported", name="The.Bear.S03.1080p.HULU.WEB-DL", titles=["The Bear"], source="loose",
            app="Sonarr", by="keeper", count=10),
         ev(2 * D + 4 * H, "client", app="Radarr", client="qBittorrent"),
