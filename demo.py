@@ -1,8 +1,10 @@
 """The app's page with made-up state, for working on the page: python3 demo.py [port] [--calm]
 
 Serves on 127.0.0.1 only (default port 8765), from a throwaway data folder; nothing here talks to any app.
-The state has a few days of activity, things that need the owner, Sonarr unreachable and qBittorrent not
-installed. --calm shows the page with every app answering and nothing to do. Not part of the image.
+The state has a few days of activity, things that need the owner (one of them an import Radarr is still
+running), Sonarr unreachable and qBittorrent not installed. It also holds a need whose torrent has left
+Transmission: the keeper's own prune_needs takes it off before the page is served, as a tick would.
+--calm shows the page with every app answering and nothing to do. Not part of the image.
 """
 
 import json
@@ -12,6 +14,7 @@ import tempfile
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(tempfile.mkdtemp(prefix="keeper-demo-"))
 os.environ["DATA_DIR"] = str(ROOT / "data")
@@ -30,16 +33,22 @@ def state(now: float, calm: bool) -> dict:
         return [now - ago, f"({kind})", {"kind": kind, **facts}]
 
     wild = "The.Wild.Robot.2024.1080p.WEB-DL.DDP5.1.Atmos.H.264-FLUX"
+    nosferatu = "Nosferatu.2024.1080p.WEB-DL.DDP5.1.H.264-FLUX"
+    severance = "Severance.S02E07.1080p.WEB.H264-SuccessfulCrab"
+    gladiator = "Gladiator.II.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX"
     dune = "Dune.Part.Two.2024.2160p.UHD.BluRay.x265.10bit.HDR.DTS-HD.MA.7.1-SWTYBLZ"
     events = [
         ev(12 * 60, "imported", name="Anora.2024.1080p.WEB-DL.DDP5.1.H.264", titles=["Anora (2024)"], source="torrent",
            app="Radarr", by="app"),
+        ev(4 * 60, "needs_look", need="still_importing", name=nosferatu, source="loose", app="Radarr"),
         ev(25 * 60, "unticked", name=wild, files=["Setup.exe", "Codec.Installer.msi"], count=2),
         ev(2 * H, "needs_look", need="unmatched", name=wild, source="torrent", app="Radarr",
            detail="has a year but no movie matched"),
         ev(3 * H, "movie_added", name="Anora.2024.1080p.WEB-DL.DDP5.1.H.264", titles=["Anora (2024)"]),
-        ev(5 * H, "needs_look", need="import_failed", name="Severance.S02E07.1080p.WEB.H264-SuccessfulCrab",
-           source="loose", app="Sonarr", detail="Sonarr found no importable episodes"),
+        ev(5 * H, "needs_look", need="import_failed", name=severance, source="loose", app="Sonarr",
+           detail="Sonarr found no importable episodes"),
+        ev(2 * D, "needs_look", need="unmatched", name=gladiator, source="torrent", app="Radarr",
+           detail="has a year but no movie matched"),
         ev(6 * H, "settings", app="Transmission", keys=["seedRatioLimited", "seedRatioLimit"]),
         ev(D + H, "seed_done", name=dune, kept=3),
         ev(D + 3 * H, "imported", name="Conclave.2024.1080p.AMZN.WEB-DL", titles=["Conclave (2024)"],
@@ -64,9 +73,14 @@ def state(now: float, calm: bool) -> dict:
     out["needs_look"] = {
         "4f1c": {"text": "", "kind": "unmatched", "ts": now - 2 * H, "name": wild, "source": "torrent", "app": "Radarr",
                  "detail": "has a year but no movie matched"},
-        "Severance.S02E07.1080p.WEB.H264-SuccessfulCrab": {
-            "text": "", "kind": "import_failed", "ts": now - 5 * H, "name": "Severance.S02E07.1080p.WEB.H264-SuccessfulCrab",
-            "source": "loose", "app": "Sonarr", "detail": "Sonarr found no importable episodes"}}
+        nosferatu: {"text": "", "kind": "still_importing", "ts": now - 4 * 60, "name": nosferatu, "source": "loose",
+                    "app": "Radarr"},
+        severance: {"text": "", "kind": "import_failed", "ts": now - 5 * H, "name": severance, "source": "loose",
+                    "app": "Sonarr", "detail": "Sonarr found no importable episodes", "path": f"Files/{severance}"},
+        "77aa": {"text": "", "kind": "unmatched", "ts": now - 2 * D, "name": gladiator, "source": "torrent",
+                 "app": "Radarr", "detail": "has a year but no movie matched"}}  # removed from Transmission since
+    out["pyload"] = {nosferatu: {"app": "Radarr", "command": 41, "posted": now - 14 * 60, "files": 1, "problems": [],
+                                 "titles": ["Nosferatu (2024)"], "look": ""}}
     out["kept"] = {"9a2e": {"name": dune, "path": f"/downloads/Torrents/Movies/{dune}", "ts": now - D - H,
                             "files": [f"{dune}/Subs/English.srt", f"{dune}/Subs/French.srt", f"{dune}/Sample.mkv"]}}
     return out
@@ -75,10 +89,16 @@ def state(now: float, calm: bool) -> dict:
 def main() -> None:
     port = next((int(a) for a in sys.argv[1:] if a.isdigit()), 8765)
     web.setup()
-    Path(os.environ["DOWNLOADS"]).mkdir()
-    data = state(time.time(), "--calm" in sys.argv)
-    web.STATE_FILE.write_text(json.dumps(data))
-    keeper.report(keeper.State(web.STATE_FILE))  # the real report, from the same state
+    downloads = Path(os.environ["DOWNLOADS"])
+    (downloads / "Files").mkdir(parents=True)
+    (downloads / "Files" / "Severance.S02E07.1080p.WEB.H264-SuccessfulCrab").write_text("made up")  # its need says so
+    web.STATE_FILE.write_text(json.dumps(state(time.time(), "--calm" in sys.argv)))
+    st = keeper.State(web.STATE_FILE)
+    in_transmission = {"torrents": [{"hashString": "4f1c"}, {"hashString": "9a2e"}]}  # not 77aa any more
+    with mock.patch.object(keeper, "transmission", return_value=in_transmission):
+        keeper.prune_needs(st)  # as a tick does: the need whose torrent left Transmission goes
+    st.save()
+    keeper.report(st)  # the real report, from the same state
     real = web.needs_you
     web.needs_you = lambda state, now, exists=None: real(state, now, lambda path: True)  # the kept folder is made up
     server = ThreadingHTTPServer(("127.0.0.1", port), web.Handler)

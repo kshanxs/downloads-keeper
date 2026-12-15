@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -164,6 +165,24 @@ class Page(unittest.TestCase):
         self.assertNotIn(KEY, out)
         for part, html_ in web.live_parts(self.STATE, keys, "", 1060).items():  # app.js swaps these in
             self.assertIn(f'<div id="{part}" data-h="{web.digest(html_)}"', out)
+
+    def test_a_phone_reads_needs_you_first(self):
+        out = web.page(self.STATE, "", web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), {}, "", 1060, "1.0.4")
+        sections = re.findall(r'<section id="([a-z]+)"', out)
+        self.assertEqual(sections, ["needs", "connects", "activity", "rules", "settings"])
+        self.assertLess(out.index('<section id="needs"'), out.index('<ol class="flow">'))
+
+    def test_on_a_phone_each_box_of_the_diagram_is_one_row_with_its_status(self):
+        diagram, rows = web.render_flow(self.STATE, web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), "", 1060).split(
+            '<div class="flow-list">')
+        names = re.findall(r'<span class="name">([^<]*)</span>', diagram)
+        self.assertEqual(re.findall(r'<details data-k="([^"]*)"><summary>', rows), names)
+        self.assertEqual(len(names), 12)
+        sonarr = rows.split('<details data-k="Sonarr">')[1].split("</details>")[0]
+        summary, more = sonarr.split("</summary>")
+        self.assertIn("<span>Unreachable</span>", summary)
+        self.assertIn("Connection refused", more)  # one tap away
+        self.assertIn("Matches each show and imports its episodes into Media/TV.", more)
 
     def test_activity_is_grouped_by_day(self):
         now = time.mktime((2026, 12, 15, 12, 0, 0, 0, 0, -1))

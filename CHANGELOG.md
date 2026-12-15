@@ -7,6 +7,8 @@
   folders, whether each app answers, what needs you and where to fix it, what it did recently and
   why, and the rules it follows. Settings come last and work as before. The status refreshes every
   30 seconds without a reload, on a phone too, in light and dark.
+- **On a phone, Needs you comes first.** How it connects folds into a short list of the apps and whether
+  each answers; tap one to see what the keeper uses it for. A wide screen shows the full diagram.
 - **Every app is checked every minute,** also without a Radarr key: connected, key missing or
   refused, unreachable, or not installed.
 - **The keeper records why.** Each event and each thing to sort by hand keeps its facts (titles, app,

@@ -665,11 +665,11 @@ h1 .ac { stroke: var(--accent); }
 section { margin-top: 48px; }
 h2 { margin: 0; font-size: 18px; font-weight: 500; }
 .sub { margin: 4px 0 16px; color: var(--fg2); }
-.flow, .nodes, .folders, .needs, .events, .rules { list-style: none; margin: 0; padding: 0; }
-.flow { display: grid; gap: 40px; }
+.flow, .nodes, .folders, .needs, .events, .rules, .rows { list-style: none; margin: 0; padding: 0; }
+.flow { display: none; }  /* the diagram, on a wide screen; a narrow one gets .flow-list */
 .stage { position: relative; min-width: 0; }
 .stage-h { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--fg2); }
-.stage:not(:last-child)::after { content: "\\2193"; position: absolute; left: 50%; bottom: -32px; transform: translateX(-50%);
+.stage:not(:last-child)::after { content: "\\2192"; position: absolute; right: -16px; top: 50%; transform: translate(50%, -50%);
   font-size: 18px; line-height: 24px; color: var(--fg3); }
 .nodes { display: grid; gap: 8px; }
 .node { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; box-shadow: var(--lift); }
@@ -688,7 +688,22 @@ h2 { margin: 0; font-size: 18px; font-weight: 500; }
 .folder::before { content: ""; position: absolute; left: -1px; top: -6px; width: 18px; height: 6px; background: var(--raised);
   border: 1px solid var(--line-strong); border-bottom: 0; border-radius: 4px 4px 0 0; }
 .sizes { margin: 10px 0 0; font: 12px/16px var(--mono); color: var(--fg3); font-variant-numeric: tabular-nums; }
-.cols { display: grid; gap: 0 48px; }
+.flow-list .stage-h { margin-top: 16px; }
+.flow-list .stage-h:first-child { margin-top: 0; }
+.rows { background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--lift); }
+.rows > li + li { border-top: 1px solid var(--line); }
+.rows summary { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: baseline; gap: 0 12px;
+  min-height: 44px; padding: 11px 16px 11px 14px; cursor: pointer; list-style: none; }
+.rows summary::-webkit-details-marker { display: none; }
+.rows summary::before { content: ""; align-self: center; width: 6px; height: 6px; margin-left: -2px;
+  border-right: 1.5px solid var(--fg3); border-bottom: 1.5px solid var(--fg3); transform: rotate(-45deg);
+  transition: transform .15s cubic-bezier(.22,1,.36,1); }
+.rows details[open] summary::before { transform: rotate(45deg); }
+.who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; }
+.rows summary .st { margin: 0; max-width: 11rem; }
+.more { padding: 0 16px 12px 34px; }
+.more .use { margin: 0; }
+.more .muted { margin: 0 0 4px; font-size: 13px; color: var(--fg3); overflow-wrap: anywhere; }
 .needs { display: grid; gap: 8px; }
 .need { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; }
 .need.bad { border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
@@ -733,12 +748,14 @@ button { height: 40px; padding: 0 20px; font: inherit; font-weight: 500; color: 
   border: 0; border-radius: 8px; cursor: pointer; transition: background-color .15s cubic-bezier(.22,1,.36,1); }
 button:hover { background: color-mix(in srgb, var(--accent) 86%, var(--fg)); }
 footer { margin: 48px 0 32px; font-size: 13px; color: var(--fg3); }
-@media (min-width: 560px) and (max-width: 959px) { .nodes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (min-width: 720px) { .wrap { padding: 0 24px; } }
-@media (min-width: 960px) {
-  .flow { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; }
-  .stage:not(:last-child)::after { content: "\\2192"; left: auto; right: -16px; bottom: auto; top: 50%; transform: translate(50%, -50%); }
-  .cols { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
+@media (min-width: 960px) {  /* the diagram across the top, then Needs you beside Recent activity */
+  .flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; }
+  .flow-list { display: none; }
+  .layout { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 48px;
+    grid-template-areas: "connects connects" "needs activity" "rules settings"; }
+  #connects { grid-area: connects; } #needs { grid-area: needs; } #activity { grid-area: activity; }
+  #rules { grid-area: rules; } #settings { grid-area: settings; }
 }
 """
 
@@ -752,8 +769,10 @@ SCRIPT = """// Downloads Keeper: every 30 s while the page is visible, fetch the
         for (const [id, part] of Object.entries(parts || {})) {
           const el = document.getElementById(id);
           if (!el || el.dataset.h === part.h || el.contains(document.activeElement)) continue;
+          const open = new Set([...el.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
           el.innerHTML = part.html;
           el.dataset.h = part.h;
+          for (const d of el.querySelectorAll("details[data-k]")) d.open = open.has(d.dataset.k);  // as the owner left them
         }
       })
       .catch(() => {});  // offline, signed out of Umbrel, or the app is restarting: the next refresh tries again
@@ -787,14 +806,19 @@ def status_line(s: Status | None) -> str:
     return f'<p class="st">{dot(s.tone)}<span>{esc(s.label)}</span>{detail}</p>'
 
 
-def node(name: str, role: str, status: Status | None, use: str, extra: str = "", cls: str = "") -> str:
-    return (f'<li class="{" ".join(["node", cls]).strip()}"><div class="node-h"><span class="name">{esc(name)}</span>'
-            f'<span class="role">{esc(role)}</span></div>{status_line(status)}<p class="use">{esc(use)}</p>{extra}</li>')
+class Node(NamedTuple):
+    """One box of How it connects: an app, this keeper, or the library."""
+    name: str
+    role: str
+    status: Status | None
+    use: str  # what the keeper does with it
+    extra: str = ""  # HTML under the use: folders and their sizes
+    cls: str = ""
 
 
-def app_node(app: str, state: dict) -> str:
+def app_node(app: str, state: dict) -> Node:
     info = FLOW_APPS[app]
-    return node(info.name, info.role, app_status(app, state), info.use)
+    return Node(info.name, info.role, app_status(app, state), info.use)
 
 
 def folders(rows: list[tuple[str, str]]) -> str:
@@ -802,40 +826,60 @@ def folders(rows: list[tuple[str, str]]) -> str:
         f'<li><span class="folder">{esc(path)}</span>{esc(what)}</li>' for path, what in rows) + "</ul>"
 
 
-def render_flow(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> str:
+def flow_stages(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> list[tuple[str, list[Node]]]:
+    """How it connects, as (stage, its boxes) from where downloads come in to where they are watched."""
     space = {k: v for k, v in _dict(state.get("space")).items() if isinstance(v, (int, float))}
     old = state.get("old_files") if isinstance(state.get("old_files"), int) else 0
     sizes = " · ".join(f"{name} {human(space[name])}" for name in ("Torrents", "Files") if name in space)
     last = state.get("last_run")
     ran = (Status(f"Ran {ago(last, now)}", "bad" if now - last > STALE else "good")
            if isinstance(last, (int, float)) and last else Status("Not run yet", "off"))
-    keeper = node("Downloads Keeper", "This app", ran, f"Every {every()} it sorts what arrived in Downloads:", folders([
+    keeper = Node("Downloads Keeper", "This app", ran, f"Every {every()} it sorts what arrived in Downloads:", folders([
         ("Torrents/Movies", "Movie torrents while they seed. Radarr imports from here."),
         ("Torrents/TV", "TV torrents while they seed. Sonarr imports from here."),
         ("Torrents/", "Every other Transmission torrent, left as it is."),
         ("Files/", "pyLoad downloads that are not movies or shows, and leftovers."
          + (f" {plural(old, 'item')} untouched for 90+ days." if old else "")),
     ]) + (f'<p class="sizes">{esc(sizes)}</p>' if sizes else ""), "keeper")
-    media = node("Media", "Your library", None,
+    media = Node("Media", "Your library", None,
                  "What Jellyfin plays. A movie that still seeds is a hardlink here, so it takes space once.", folders([
                      ("Media/Movies", "Movies, one folder each, named for Jellyfin."),
                      ("Media/TV", "Shows, with a folder for each season."),
                  ]) + (f'<p class="sizes">Media {esc(human(space["Media"]))}</p>' if "Media" in space else ""))
-    stages = [
+    return [
         ("Comes in", [app_node("jellyseerr", state), app_node("transmission", state),
-                      node("Phone login", "Port 9092", phone_status(user),
+                      Node("Phone login", "Port 9092", phone_status(user),
                            "Transmission for phone apps. Use it over Tailscale; set the login under Settings."),
                       app_node("pyload", state), app_node("qbittorrent", state)]),
         ("Sorted", [keeper]),
         ("Filed", [app_node("radarr", state), app_node("sonarr", state), app_node("prowlarr", state),
-                   node("Recyclarr", "Quality profiles", recyclarr_status(keys),
+                   Node("Recyclarr", "Quality profiles", recyclarr_status(keys),
                         "Part of this app. Syncs TRaSH Guides profiles and naming into Radarr and Sonarr every "
                         "night at 04:30.")]),
         ("Watched", [media, app_node("jellyfin", state)]),
     ]
-    return '<ol class="flow">' + "".join(
-        f'<li class="stage"><h3 class="stage-h">{esc(title)}</h3><ul class="nodes">{"".join(nodes)}</ul></li>'
-        for title, nodes in stages) + "</ol>"
+
+
+def render_flow(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> str:
+    """The same boxes twice: a diagram on a wide screen, and on a narrow one a short list (one line each, what
+    the keeper uses it for one tap away), so the phone gets to Recent activity without scrolling past it."""
+    stages = flow_stages(state, keys, user, now)
+    diagram = '<ol class="flow">' + "".join(
+        f'<li class="stage"><h3 class="stage-h">{esc(title)}</h3><ul class="nodes">'
+        + "".join(f'<li class="{" ".join(["node", n.cls]).strip()}"><div class="node-h"><span class="name">'
+                  f'{esc(n.name)}</span><span class="role">{esc(n.role)}</span></div>{status_line(n.status)}'
+                  f'<p class="use">{esc(n.use)}</p>{n.extra}</li>' for n in nodes)
+        + "</ul></li>" for title, nodes in stages) + "</ol>"
+    rows = "".join(
+        f'<h3 class="stage-h">{esc(title)}</h3><ul class="rows">'
+        + "".join(f'<li><details data-k="{esc(n.name)}"><summary><span class="who"><span class="name">{esc(n.name)}'
+                  f'</span><span class="role">{esc(n.role)}</span></span>'
+                  + (f'<span class="st">{dot(n.status.tone)}<span>{esc(n.status.label)}</span></span>' if n.status else "")
+                  + '</summary><div class="more">'
+                  + (f'<p class="muted">{esc(n.status.detail)}</p>' if n.status and n.status.detail else "")
+                  + f'<p class="use">{esc(n.use)}</p>{n.extra}</div></details></li>' for n in nodes)
+        + "</ul>" for title, nodes in stages)
+    return diagram + f'<div class="flow-list">{rows}</div>'
 
 
 def render_needs(needs: list[Need]) -> str:
@@ -999,18 +1043,18 @@ def page(state: dict, report: str, keys: dict[str, tuple[str, str]], saved: dict
 </div></header>
 <main class="wrap">
 {message}
-<section aria-labelledby="flow-h"><h2 id="flow-h">How it connects</h2>
-<p class="sub">Where downloads come from, where the keeper sends them, and whether each app answers. Checked every
-{esc(every())}.</p>
-{live("live-flow")}</section>
-<div class="cols">
+<div class="layout">
 <section id="needs" aria-labelledby="needs-h"><h2 id="needs-h">Needs you</h2>
 <p class="sub">What the keeper could not do on its own.</p>
 {live("live-needs")}</section>
-<section aria-labelledby="activity-h"><h2 id="activity-h">Recent activity</h2>
+<section id="connects" aria-labelledby="flow-h"><h2 id="flow-h">How it connects</h2>
+<p class="sub">Where downloads come from, where the keeper sends them, and whether each app answers. Checked every
+{esc(every())}.</p>
+{live("live-flow")}</section>
+<section id="activity" aria-labelledby="activity-h"><h2 id="activity-h">Recent activity</h2>
 <p class="sub">What it did and why, newest first.</p>
 {live("live-activity")}</section>
-<section aria-labelledby="rules-h"><h2 id="rules-h">What it does</h2>
+<section id="rules" aria-labelledby="rules-h"><h2 id="rules-h">What it does</h2>
 <p class="sub">The rules behind everything above.</p>
 {render_rules()}
 <details class="report"><summary>Keeper report, as written to Downloads</summary><div class="md">{report_html}</div>

@@ -95,8 +95,9 @@ Open Downloads Keeper on Umbrel to see, from the top:
 - the rules it follows, and the latest Keeper report,
 - settings: API keys and the Transmission login for phone apps.
 
-The status refreshes every 30 seconds while the page is open. It works on a phone and follows the
-light or dark setting of the device.
+The status refreshes every 30 seconds while the page is open, and follows the light or dark setting of
+the device. On a phone, Needs you comes right after the header, and How it connects is a short list:
+one line per app with whether it answers, and a tap shows what the keeper uses it for.
 
 **API keys.** Radarr, Sonarr and Prowlarr keys are read from those apps' own settings
 (`config.xml`) when Downloads Keeper starts, so there is nothing to copy. Restart Downloads Keeper after
