@@ -440,5 +440,125 @@ class Sentences(unittest.TestCase):
                          (keeper.RATIO, keeper.SEED_MINUTES, keeper.RADARR_GRACE, keeper.IMPORT_NOTE))
 
 
+def look(kind: str, **facts) -> dict:
+    return {"text": "the keeper's own words", "kind": kind, "ts": 1000, **facts}
+
+
+class AppStates(unittest.TestCase):
+    def status(self, app: str, rec: dict | None) -> tuple[str, str]:
+        return web.app_status(app, {"apps": {app: rec}} if rec else {})[:2]
+
+    def test_required_and_optional_apps(self):
+        cases = [("radarr", {"state": "ok"}, ("Connected", "good")),
+                 ("radarr", {"state": "no_key"}, ("Key missing", "bad")),
+                 ("sonarr", {"state": "bad_key"}, ("Key refused", "bad")),
+                 ("transmission", {"state": "down", "detail": "Connection refused"}, ("Unreachable", "bad")),
+                 ("transmission", {"state": "absent"}, ("Not running", "bad")),
+                 ("jellyfin", {"state": "no_key"}, ("No key (optional)", "off")),
+                 ("jellyfin", {"state": "bad_key"}, ("Key refused", "warn")),
+                 ("prowlarr", {"state": "down"}, ("Unreachable", "warn")),
+                 ("qbittorrent", {"state": "absent"}, ("Not installed", "off")),
+                 ("pyload", None, ("Not checked yet", "off")),
+                 ("jellyseerr", {"state": "a later state"}, ("Not checked yet", "off"))]
+        for app, rec, want in cases:
+            with self.subTest(app=app, rec=rec):
+                self.assertEqual(self.status(app, rec), want)
+        self.assertEqual(web.app_status("radarr", {"apps": {"radarr": {"state": "down", "detail": "timed out"}}}).detail,
+                         "timed out")
+
+    def test_every_app_the_keeper_checks_is_drawn(self):
+        with mock.patch.dict(keeper.KEYS, clear=True):
+            self.assertEqual(set(keeper.app_checks()), set(web.FLOW_APPS))
+
+    def test_recyclarr_and_the_phone_login(self):
+        keys = web.api_keys({}, {"FOUND_RADARR_KEY": KEY})
+        self.assertEqual(web.recyclarr_status(keys).tone, "warn")
+        self.assertEqual(web.recyclarr_status(web.api_keys({"sonarr": KEY}, {"FOUND_RADARR_KEY": KEY})).tone, "good")
+        self.assertEqual(web.phone_status("phone"), web.Status("Login set for phone", "good"))
+        self.assertIn("refuses everyone", web.phone_status("").label)
+
+
+class NeedsYou(unittest.TestCase):
+    def needs(self, state: dict, exists=lambda path: True) -> list:
+        return web.needs_you(state, 2000, exists)
+
+    def test_nothing_to_do(self):
+        self.assertEqual(self.needs({"apps": {app: {"state": "ok"} for app in web.FLOW_APPS}}), [])
+        self.assertEqual(self.needs({}), [])
+
+    def test_what_it_could_not_sort_says_why_and_where(self):
+        state = {"needs_look": {
+            "a": look("unmatched", name="Dune.2021", source="torrent", app="Radarr",
+                      detail="has a year but no movie matched"),
+            "b": look("import_failed", name="Show.S01", source="loose", app="Sonarr",
+                      detail="Sonarr found no importable episodes"),
+            "c": look("add_failed", name="Old.1999", source="torrent", app="Radarr", title="Old", code=400),
+            "d": look("symlinks", name="Linked", source="loose"),
+            "e": look("unmatched", name="Pack", source="torrent", app="Radarr",
+                      detail="some files not recognised: x.mkv, y.mkv")}}
+        needs = {n.title: n for n in self.needs(state)}
+        self.assertEqual(set(needs), {"Dune.2021", "Show.S01", "Old.1999", "Linked", "Pack"})
+        self.assertEqual(needs["Dune.2021"].why, "It looks like a movie, but Radarr found no match for its name.")
+        self.assertEqual(needs["Dune.2021"].fix, "Pick the title in Radarr > Wanted > Manual Import.")
+        self.assertEqual(needs["Dune.2021"].meta, "Torrent · 16 min ago")
+        self.assertEqual(needs["Show.S01"].why, "Sonarr could not import it: Sonarr found no importable episodes.")
+        self.assertEqual(needs["Show.S01"].fix, "It is in Files/ now. Import it in Sonarr > Wanted > Manual Import.")
+        self.assertEqual(needs["Old.1999"].fix, "Add Old in Radarr yourself, then import it in Radarr > Wanted > Manual Import.")
+        self.assertIn("symlinks", needs["Linked"].why)
+        self.assertEqual(needs["Pack"].why, "Radarr recognised only some of its videos. Not recognised: x.mkv, y.mkv.")
+
+    def test_an_entry_from_before_shows_its_text(self):
+        need, = self.needs({"needs_look": {"h": 'torrent "X": has a year but no movie matched'}})
+        self.assertEqual(need.title, 'torrent "X": has a year but no movie matched')
+        self.assertIn("Manual Import", need.fix)
+
+    def test_files_left_in_torrents_until_the_folder_is_gone(self):
+        kept = {"kept": {"h": {"name": "Pack", "path": "/downloads/Torrents/Movies/Pack", "ts": 1000,
+                               "files": [f"Pack/sub{i}.srt" for i in range(7)]}}}
+        need, = self.needs(kept)
+        self.assertEqual(need.title, "Pack")
+        self.assertIn("no copy of 7 files", need.why)
+        self.assertIn("sub4.srt and 2 more", need.why)
+        self.assertIn("Downloads/Torrents/Movies/Pack", need.fix)
+        self.assertEqual(self.needs(kept, exists=lambda path: False), [])
+
+    def test_an_app_the_keeper_needs_comes_first(self):
+        state = {"apps": {"sonarr": {"state": "down", "detail": "Connection refused"}, "jellyfin": {"state": "no_key"},
+                          "prowlarr": {"state": "down"}, "qbittorrent": {"state": "absent"}},
+                 "needs_look": {"a": look("symlinks", name="Linked", source="loose")}}
+        needs = self.needs(state)
+        self.assertEqual([n.title for n in needs], ["Sonarr is unreachable", "Linked"])
+        self.assertEqual(needs[0].tone, "bad")
+        self.assertIn("Connection refused", needs[0].why)
+
+    def test_a_missing_radarr_key_is_one_thing_and_errors_are_another(self):
+        state = {"apps": {"radarr": {"state": "no_key"}, "prowlarr": {"state": "bad_key"}},
+                 "problems": {"Radarr API key": "not found", "Tidying Downloads": "OSError: nope",
+                              "Seeding limits": "URLError: down"}}
+        needs = self.needs(state)
+        self.assertEqual([(n.title, n.tone, n.settings) for n in needs],
+                         [("Radarr has no API key", "bad", True), ("Prowlarr refused its API key", "warn", True),
+                          ("The last run did not finish everything", "warn", False)])
+        self.assertEqual(needs[2].why, "Tidying Downloads: OSError: nope; Seeding limits: URLError: down")
+        self.assertEqual(self.needs({"problems": {"Radarr API key": "not found"}})[0].title, "Radarr has no API key")
+
+    def test_a_jellyfin_library_on_all_of_downloads(self):
+        need, = self.needs({"jellyfin_all_downloads": True})
+        self.assertIn("Jellyfin > Dashboard > Libraries", need.fix)
+
+
+class Overall(unittest.TestCase):
+    def test_states(self):
+        need = web.Need("X", "why", "fix")
+        bad = web.Need("Sonarr is unreachable", "It did not answer.", "fix", "bad")
+        self.assertEqual(web.overall({}, [], 100).label, "Starting")
+        self.assertEqual(web.overall({"last_run": 100}, [], 100 + 2 * 3600)[:2], ("Last run 2 h ago", "bad"))
+        self.assertEqual(web.overall({"last_run": 100}, [], 160), web.Status("All good", "good", "Nothing needs you."))
+        self.assertEqual(web.overall({"last_run": 100}, [need], 160)[:2], ("1 thing needs you", "warn"))
+        self.assertEqual(web.overall({"last_run": 100}, [need, need], 160)[:2], ("2 things need you", "warn"))
+        self.assertEqual(web.overall({"last_run": 100}, [bad], 160), web.Status(bad.title, "bad", bad.why))
+        self.assertEqual(web.overall({"last_run": 100}, [bad, need], 160), web.Status(bad.title, "bad", "2 things need you"))
+
+
 if __name__ == "__main__":
     unittest.main()

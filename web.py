@@ -26,6 +26,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 ENV = os.environ.get
 DATA = Path(ENV("DATA_DIR", "/data"))
@@ -384,6 +385,181 @@ SENTENCES = {  # an event's kind (State.event) -> its data as (what happened, wh
 }
 
 
+def ago(ts: float | None, now: float) -> str:
+    if not ts:
+        return "not yet"
+    secs = max(0, int(now - ts))
+    if secs < 90:
+        return "just now"
+    if secs < 5400:
+        return f"{secs // 60} min ago"
+    if secs < 172800:
+        return f"{secs // 3600} h ago"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+# ----------------------------------------------------------------------------- the apps and what needs the owner
+
+class App(NamedTuple):
+    name: str
+    role: str
+    use: str  # what the keeper does with it, or why it is on the page
+    required: bool  # the keeper cannot do its job without it
+
+
+FLOW_APPS = {  # every app the keeper asks whether it answers (keeper.app_checks), in the order they are drawn
+    "jellyseerr": App("Jellyseerr", "Requests",
+                      "You ask for a movie or show here, and Radarr or Sonarr fetches it. The keeper leaves those alone.",
+                      False),
+    "transmission": App("Transmission", "Movie and TV torrents",
+                        "The keeper unticks executables, hands each torrent to Radarr or Sonarr and sets seeding limits.",
+                        True),
+    "pyload": App("pyLoad", "Direct downloads",
+                  "Saves to the top of Downloads. The keeper sorts each download after 30 quiet minutes.", False),
+    "qbittorrent": App("qBittorrent", "Other torrents",
+                       "For programs, games and music. The keeper never touches its torrents, only its folders.", False),
+    "radarr": App("Radarr", "Movies", "Matches each movie and imports it into Media/Movies.", True),
+    "sonarr": App("Sonarr", "Shows", "Matches each show and imports its episodes into Media/TV.", True),
+    "prowlarr": App("Prowlarr", "Indexers",
+                    "Finds releases for Radarr and Sonarr. The keeper checks it hourly for an indexer proxy.", False),
+    "jellyfin": App("Jellyfin", "Plays the library",
+                    "Radarr and Sonarr tell it about new files. With its key, the keeper checks its libraries hourly.",
+                    False),
+}
+
+STATES = {  # an app's state (keeper.app_state) -> (label, tone)
+    "ok": ("Connected", "good"),
+    "no_key": ("Key missing", "bad"),
+    "bad_key": ("Key refused", "bad"),
+    "down": ("Unreachable", "bad"),
+    "absent": ("Not running", "bad"),
+    "unknown": ("Not checked yet", "off"),
+}
+OPTIONAL_STATES = STATES | {"no_key": ("No key (optional)", "off"), "bad_key": ("Key refused", "warn"),
+                            "down": ("Unreachable", "warn"), "absent": ("Not installed", "off")}
+STALE = 1800  # seconds without a run before the page says the keeper may have stopped
+
+
+class Status(NamedTuple):
+    label: str
+    tone: str  # good | warn | bad | off
+    detail: str = ""
+
+
+class Need(NamedTuple):
+    """Something the owner has to act on: what, why, and where to fix it."""
+    title: str
+    why: str
+    fix: str
+    tone: str = "warn"  # bad: the keeper cannot do its job until it is fixed
+    meta: str = ""  # where it came from and since when
+    settings: bool = False  # the fix is under Settings on this page
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def app_status(app: str, state: dict) -> Status:
+    """How an app did in the keeper's last check. An optional app that is not installed, or has no key, is fine."""
+    rec = _dict(_dict(state.get("apps")).get(app))
+    s = rec.get("state") if rec.get("state") in STATES else "unknown"
+    label, tone = (STATES if FLOW_APPS[app].required else OPTIONAL_STATES)[s]
+    return Status(label, tone, str(rec.get("detail") or "") if s == "down" else "")
+
+
+def recyclarr_status(keys: dict[str, tuple[str, str]]) -> Status:
+    if keys["radarr"][0] and keys["sonarr"][0]:
+        return Status("Has the Radarr and Sonarr keys", "good")
+    return Status("Waiting for the Radarr and Sonarr keys", "warn")
+
+
+def phone_status(user: str) -> Status:
+    return Status(f"Login set for {user}", "good") if user else Status("No login yet: port 9092 refuses everyone", "off")
+
+
+def app_needs(state: dict) -> dict[str, Need]:
+    out = {}
+    for app, info in FLOW_APPS.items():
+        rec, name = _dict(_dict(state.get("apps")).get(app)), info.name
+        where = f"Paste it under Settings. {name} shows it in Settings > General."
+        s = rec.get("state")
+        if s == "bad_key":
+            out[app] = Need(f"{name} refused its API key", "The key saved here, or found in its settings, is wrong.",
+                            where, "bad" if info.required else "warn", settings=True)
+        elif not info.required:
+            continue
+        elif s == "no_key":
+            stopped = "Nothing is" if app == "radarr" else f"{info.role} are"  # without Radarr's key nothing runs
+            out[app] = Need(f"{name} has no API key", f"{stopped} sorted until the keeper has it.", where, "bad",
+                            settings=True)
+        elif s == "down":
+            out[app] = Need(f"{name} is unreachable", f"It did not answer ({rec.get('detail') or 'no reason given'}).",
+                            f"Open {name} on your Umbrel and check that it runs. The keeper tries again every minute.",
+                            "bad")
+        elif s == "absent":
+            out[app] = Need(f"{name} is not running", f"Umbrel has no running {name} on its network.",
+                            f"Install or start {name} from the Umbrel App Store.", "bad")
+    return out
+
+
+def needs_you(state: dict, now: float, exists=os.path.lexists) -> list[Need]:
+    """Everything the owner has to act on, what stops the keeper first. `exists` tells whether a folder left in
+    Torrents is still there (the owner may have sorted it since the last report)."""
+    needs = app_needs(state)
+    problems = _dict(state.get("problems"))
+    if "Radarr API key" in problems:
+        needs.setdefault("radarr", Need("Radarr has no API key", "Nothing is sorted until the keeper has it.",
+                                        "Paste it under Settings. Radarr shows it in Settings > General.", "bad",
+                                        settings=True))
+    errors = [f"{step}: {text}" for step, text in problems.items() if step != "Radarr API key"]
+    if errors:
+        needs["errors"] = Need("The last run did not finish everything", "; ".join(errors),
+                               "The keeper tries again on the next run. Usually an app was restarting.")
+    looks = _dict(state.get("needs_look"))
+    for key, look in sorted(looks.items(), key=lambda kv: -_dict(kv[1]).get("ts", 0)):
+        if isinstance(look, dict):
+            why, fix = look_reason(str(look.get("kind") or ""), look)
+            source = "pyLoad download" if look.get("source") == "loose" else "Torrent"
+            needs[f"look:{key}"] = Need(str(look.get("name") or look.get("text") or key), why, fix,
+                                        meta=f"{source} · {ago(look.get('ts'), now)}")
+        elif isinstance(look, str):  # written by 1.0.x: the text says what it is
+            needs[f"look:{key}"] = Need(look, "", look_reason("", {})[1])
+    for key, kept in _dict(state.get("kept")).items():
+        if not isinstance(kept, dict) or not exists(str(kept.get("path") or "")):
+            continue
+        files = [os.path.basename(f) for f in kept.get("files") or []]
+        more = f" and {len(files) - 5} more" if len(files) > 5 else ""
+        needs[f"kept:{key}"] = Need(
+            str(kept.get("name") or key),
+            f"Media has no copy of {plural(len(files), 'file')} in it, so nothing was deleted after seeding: "
+            f"{', '.join(files[:5])}{more}.",
+            f"In Umbrel's Files app, open Downloads/{short(kept['path'])}, keep what you need and delete the rest.",
+            meta=f"Left in Torrents · {ago(kept.get('ts'), now)}")
+    if state.get("jellyfin_all_downloads"):
+        needs["jellyfin library"] = Need(
+            "A Jellyfin library points at all of Downloads",
+            "Jellyfin then also lists torrents that still seed and everything in Files/.",
+            "In Jellyfin > Dashboard > Libraries, point it at Media/Movies or Media/TV.")
+    return sorted(needs.values(), key=lambda n: n.tone != "bad")
+
+
+def overall(state: dict, needs: list[Need], now: float) -> Status:
+    last = state.get("last_run")
+    if not isinstance(last, (int, float)) or not last:
+        return Status("Starting", "off", "The first run begins within a minute.")
+    if now - last > STALE:
+        return Status(f"Last run {ago(last, now)}", "bad",
+                      "The keeper may have stopped. Restart Downloads Keeper on your Umbrel.")
+    count = f"{plural(len(needs), 'thing')} need{'s' if len(needs) == 1 else ''} you"
+    bad = [n for n in needs if n.tone == "bad"]
+    if bad:
+        return Status(bad[0].title, "bad", count if len(needs) > 1 else bad[0].why)
+    if needs:
+        return Status(count, "warn", "Each one says where to fix it.")
+    return Status("All good", "good", "Nothing needs you.")
+
+
 def events(state: dict) -> list[list]:
     """The keeper's events, newest first, without entries another version wrote in a shape this one cannot read."""
     return [e for e in state.get("events") or []
@@ -407,19 +583,6 @@ def sentence(entry: list) -> tuple[str, str]:
 
 def esc(text) -> str:
     return html.escape(str(text), quote=True)
-
-
-def ago(ts: float | None, now: float) -> str:
-    if not ts:
-        return "not yet"
-    secs = max(0, int(now - ts))
-    if secs < 90:
-        return "just now"
-    if secs < 5400:
-        return f"{secs // 60} min ago"
-    if secs < 172800:
-        return f"{secs // 3600} h ago"
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
 def markdown(text: str) -> str:
