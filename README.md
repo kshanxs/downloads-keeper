@@ -62,11 +62,11 @@ Downloads/
 - **Added in qBittorrent:** never touched. Other torrents in Transmission (music, software, unknown)
   stay where they are.
 
-Anything it cannot match is listed under "Needs a look" in `Keeper report.md` and on the app's page, as is
-a torrent or download that an app refused (the others are still sorted; it is tried again every minute).
-Sort it in Radarr → Wanted → Manual Import. The keeper never deletes your files. It removes only empty
-folders, and anything left next to an imported pyLoad download (an nfo, your notes, photos) moves into
-`Files/`.
+Anything it cannot match is listed under "Needs you" on the app's page, with why and where to fix it,
+and under "Needs a look" in `Keeper report.md`, as is a torrent or download that an app refused (the
+others are still sorted; it is tried again every minute). Sort it in Radarr → Wanted → Manual Import.
+The keeper never deletes your files. It removes only empty folders, and anything left next to an
+imported pyLoad download (an nfo, your notes, photos) moves into `Files/`.
 
 `Media/Movies` and `Media/TV` are created whenever they are missing, before anything else runs. Every
 hour it also puts drifted settings back: qBittorrent and Transmission folders, Transmission's seeding
@@ -80,12 +80,21 @@ back), and with a Jellyfin key it warns when a Jellyfin library points at all of
 
 ## The app's page
 
-Open Downloads Keeper on Umbrel to see:
+Open Downloads Keeper on Umbrel to see, from the top:
 
-- when it last ran and any problems in that run,
-- where each API key came from, or that it is missing,
-- the latest Keeper report,
+- what it is, when it last ran, and one overall state: all good, how many things need you, or the
+  worst problem by name (an app that does not answer, a missing key),
+- how it connects: where downloads come in (Jellyseerr, Transmission, pyLoad, qBittorrent, the phone
+  login), the keeper's folders, Radarr, Sonarr, Prowlarr and Recyclarr, then Media and Jellyfin. Each
+  app shows whether it answered the last check (every minute) and what the keeper uses it for,
+- needs you: what it could not sort, files left in Torrents after seeding, an app that is down or
+  has no key, each with why and where to fix it,
+- recent activity in plain sentences, grouped by day, each with the reason,
+- the rules it follows, and the latest Keeper report,
 - settings: API keys and the Transmission login for phone apps.
+
+The status refreshes every 30 seconds while the page is open. It works on a phone and follows the
+light or dark setting of the device.
 
 **API keys.** Radarr, Sonarr and Prowlarr keys are read from those apps' own settings
 (`config.xml`) when Downloads Keeper starts, so there is nothing to copy. Restart Downloads Keeper after
@@ -152,9 +161,11 @@ Standard library Python 3.13, no packages.
 
 ```sh
 python3 -m unittest -v
+python3 demo.py          # the page with made-up state on http://127.0.0.1:8765/ (--calm: nothing to do)
 ```
 
-`keeper.py` is the sorting loop, `web.py` the page and settings. Releases: bump `VERSION`, add a
+`keeper.py` is the sorting loop, `web.py` the page and settings. The keeper records each event with a
+kind and its facts in `state.json`; `web.sentence` turns them into the page's sentences. Releases: bump `VERSION`, add a
 `## x.y.z` section to `CHANGELOG.md` and push to `main`. The workflow tests, builds the image for amd64
 and arm64, pushes it to `ghcr.io/kshanxs/downloads-keeper`, tags the release, and the store's hourly
 check moves the app to the new image (pinned by digest).

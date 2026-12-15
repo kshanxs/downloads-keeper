@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **A page that explains itself.** It says what the app does, shows how Jellyseerr, Transmission,
+  pyLoad, qBittorrent, Radarr, Sonarr, Prowlarr, Recyclarr and Jellyfin connect through the keeper's
+  folders, whether each app answers, what needs you and where to fix it, what it did recently and
+  why, and the rules it follows. Settings come last and work as before. The status refreshes every
+  30 seconds without a reload, on a phone too, in light and dark.
+- **Every app is checked every minute,** also without a Radarr key: connected, key missing or
+  refused, unreachable, or not installed.
+- **The keeper records why.** Each event and each thing to sort by hand keeps its facts (titles, app,
+  reason), so the page and the report say it in plain words. Older entries still show their text.
+- **A Jellyfin library on all of Downloads** is noted once when it appears, not every hour, and stays
+  under Needs you while it lasts.
+
 ## 1.0.3
 
 - **A slow import no longer stalls the keeper.** It asks Radarr or Sonarr for an import once and checks
