@@ -209,6 +209,200 @@ def same_origin(headers) -> bool:
     return urllib.parse.urlsplit(origin).netloc == host
 
 
+# ----------------------------------------------------------------------------- what the keeper did, in plain words
+
+# The keeper's limits, for the page's words. keeper.py reads the same variables (a test keeps them equal).
+SEED_RATIO = float(ENV("SEED_RATIO", "2"))
+SEED_MINUTES = int(ENV("SEED_MINUTES", str(7 * 24 * 60)))
+RADARR_GRACE = int(ENV("RADARR_GRACE", "180"))
+IMPORT_NOTE = 600  # seconds before an import still running is listed
+
+MEDIA = {"Radarr": "Media/Movies", "Sonarr": "Media/TV"}
+SETTING_NAMES = {  # Transmission's and qBittorrent's setting names, as the page says them
+    "download-dir": "download folder", "save_path": "download folder",
+    "incomplete-dir": "folder for unfinished downloads", "incomplete-dir-enabled": "folder for unfinished downloads",
+    "temp_path": "folder for unfinished downloads", "temp_path_enabled": "folder for unfinished downloads",
+    "seedRatioLimited": "seeding ratio", "seedRatioLimit": "seeding ratio",
+    "port-forwarding-enabled": "port forwarding", "upnp": "UPnP", "rename-partial-files": "names for unfinished files",
+    "auto_tmm_enabled": "automatic torrent management", "category_changed_tmm_enabled": "automatic torrent management",
+    "torrent_changed_tmm_enabled": "automatic torrent management",
+}
+RESET_WHY = "Umbrel's media set-up can change these when an app is reinstalled. The keeper checks every hour."
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PB"
+
+
+def and_list(items) -> str:
+    items = [str(i) for i in items]
+    return f"{', '.join(items[:-1])} and {items[-1]}" if len(items) > 1 else "".join(items)
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def num(x: float) -> str:
+    return f"{x:g}"
+
+
+def short(path: str) -> str:
+    """A path in the keeper's container, as it is under Downloads."""
+    return str(path).removeprefix("/downloads/")
+
+
+def seeding() -> str:
+    return f"ratio {num(SEED_RATIO)} or {num(SEED_MINUTES / 1440)} days"
+
+
+def look_reason(kind: str, d: dict) -> tuple[str, str]:
+    """Why the keeper could not sort something, and where the owner sorts it, from a State.flag record."""
+    app = d.get("app") or "Radarr"
+    manual = f"{app} > Wanted > Manual Import"
+    detail = str(d.get("detail") or "").rstrip(".")
+    if d.get("source") != "loose":
+        there = ""
+    elif d.get("left") == "Downloads":
+        there = f"It is still in Downloads, since {app} may have moved part of it already. "
+    else:
+        there = f"It is in {d.get('path') or 'Files/'} now. "
+    if kind == "unmatched":
+        if detail.startswith("some files not recognised: "):
+            why = f"{app} recognised only some of its videos. Not recognised: {detail.split(': ', 1)[1]}."
+        elif detail == "has a year but no movie matched":
+            why = f"It looks like a movie, but {app} found no match for its name."
+        else:
+            why = f"{app} did not recognise it" + (f" ({detail})." if detail else ".")
+        return why, f"{there}Pick the title in {manual}."
+    if kind == "add_failed":
+        title = d.get("title") or d.get("name")
+        return (f"{app} would not add {title} (HTTP {d.get('code')}).",
+                f"Add {title} in {app} yourself, then import it in {manual}.")
+    if kind == "import_failed":
+        check = f"Check what reached {MEDIA.get(app, 'Media')}, then import the rest in {manual}." \
+            if d.get("left") == "Downloads" else f"Import it in {manual}."
+        return f"{app} could not import it: {detail or 'it gave no reason'}.", there + check
+    if kind == "symlinks":
+        return ("It holds symlinks, which Radarr and Sonarr would follow out of Downloads, so it was not imported.",
+                f"{there}Sort it by hand.")
+    if kind == "still_importing":
+        stays = "It stays in Downloads" if d.get("source") == "loose" else "The torrent is not called sorted"
+        return (f"{app} began importing it over {plural(round(IMPORT_NOTE / 60), 'minute')} ago and has not finished. "
+                f"{stays} until it does.",
+                f"Usually nothing: this clears when the import ends. If it stays, look in {app} > System > Tasks.")
+    if kind == "error":
+        return (f"The keeper hit an error with it ({detail or 'no reason given'}). Everything else was still sorted.",
+                "It is tried again every minute. If this stays, check that Radarr and Sonarr answer, or sort it by "
+                "hand in Radarr > Wanted > Manual Import.")
+    return str(d.get("text") or ""), "Sort it in Radarr > Wanted > Manual Import, or in Sonarr for shows."
+
+
+NEED_EVENTS = {  # a State.flag kind -> how the activity list says it appeared; any other kind "Could not sort"
+    "still_importing": lambda d: f"Waiting for {d.get('app') or 'Radarr'} to finish importing {d['name']}",
+    "error": lambda d: f"Could not handle {d['name']} this run",
+}
+
+
+def _imported(d: dict) -> tuple[str, str]:
+    app = d["app"]
+    what = and_list(d.get("titles") or [d["name"]])
+    if app == "Sonarr" and d.get("count"):
+        what = f"{plural(d['count'], 'episode file')} of {what}"
+    if d.get("source") == "loose":
+        return f"Moved {what} from Downloads into {MEDIA[app]} through {app}", \
+            "A finished pyLoad download, untouched for 30 minutes."
+    if d.get("by") == "app":
+        return f"{app} imported {what} into {MEDIA[app]}", \
+            "As a hardlink, so the copy that keeps seeding takes no extra space."
+    notes = "; ".join(d.get("notes") or [])
+    return (f"Imported {what} into {MEDIA[app]} through {app}",
+            f"{app} had not taken it {plural(round(RADARR_GRACE / 60), 'minute')} after it finished, so the keeper "
+            f"asked it to." + (f" {app} noted: {notes}." if notes else ""))
+
+
+def _seed_done(d: dict) -> tuple[str, str]:
+    if d.get("kept"):
+        return (f"Removed {d['name']} from Transmission after seeding, and left its files in Torrents/",
+                f"Media has no copy of {plural(d['kept'], 'file')} in it, so nothing was deleted.")
+    return (f"Removed {d['name']} from Transmission after seeding",
+            "Media has every file, so the torrent's own copy was deleted. The library copy stays.")
+
+
+def _to_files(d: dict) -> tuple[str, str]:
+    why = {"leftover": "What the import left next to the video, such as notes or photos.",
+           "look": "It could not be imported, so it waits there for you."}.get(
+        d.get("why"), "It is not a movie or show, and nothing in it changed for 30 minutes.")
+    dest = d.get("dest") or d["name"]
+    return f"Moved {d['name']} into Files/" + (f" as {dest}" if dest != d["name"] else ""), why
+
+
+def _client(d: dict) -> tuple[str, str]:
+    if d.get("client") == "qBittorrent":
+        return (f"Turned qBittorrent off in {d['app']} again",
+                "Radarr and Sonarr download through Transmission. qBittorrent is for everything else.")
+    return f"Put back {d['app']}'s Transmission download client, saving to {short(d['folder'])}", RESET_WHY
+
+
+SENTENCES = {  # an event's kind (State.event) -> its data as (what happened, why)
+    "unticked": lambda d: (
+        f"Unticked {plural(d.get('count', len(d['files'])), 'file')} in {d['name']}: {', '.join(d['files'])}"
+        + (f" and {d['count'] - len(d['files'])} more" if d.get("count", 0) > len(d["files"]) else ""),
+        "Executables in movie torrents are a common way to spread malware, so they are never downloaded."),
+    "movie_added": lambda d: (
+        f"Recognised {d['name']} as {and_list(d['titles'])} and handed it to Radarr",
+        f"It seeds from Torrents/Movies until {seeding()}. Radarr imports it when it finishes."),
+    "show_added": lambda d: (
+        f"Recognised {d['name']} as {d['title']} and handed it to Sonarr",
+        f"It seeds from Torrents/TV until {seeding()}. Sonarr imports the episodes when it finishes."),
+    "imported": _imported,
+    "seed_stopped": lambda d: (f"Stopped seeding {d['name']}", f"It had seeded for {num(d['days'])} days, the limit."),
+    "seed_done": _seed_done,
+    "to_files": _to_files,
+    "needs_look": lambda d: (NEED_EVENTS.get(d.get("need"), lambda d: f"Could not sort {d['name']}")(d),
+                             look_reason(d.get("need", ""), d)[0]),
+    "settings": lambda d: (
+        f"Put back {d['app']}'s {and_list(dict.fromkeys(SETTING_NAMES.get(k, k) for k in d['keys']))}", RESET_WHY),
+    "client": _client,
+    "root_added": lambda d: (f"Put back {d['folder']} as {d['app']}'s root folder", f"{d['app']} files the library there."),
+    "root_removed": lambda d: (f"Removed {short(d['folder'])} from {d['app']}'s root folders",
+                               "No movie was in it, and new movies belong in Media/Movies."),
+    "indexer_proxy": lambda d: (
+        "Prowlarr has an indexer proxy (FlareSolverr) again",
+        "Umbrel's Prowlarr app ships one and its updates bring it back. Remove it in Prowlarr > Settings > Indexers "
+        "if you do not use it."),
+    "jellyfin_library": lambda d: (
+        "A Jellyfin library points at all of Downloads",
+        "Point it at Media/Movies or Media/TV in Jellyfin > Dashboard > Libraries."),
+    "check_failed": lambda d: (f"Could not reach {d['app']} for the hourly check", str(d.get("error") or "")),
+    "state_reset": lambda d: (f"Set an unreadable state.json aside as {d['bad']} and started fresh",
+                              "Its record of what it already handled starts over. Your files are untouched."),
+}
+
+
+def events(state: dict) -> list[list]:
+    """The keeper's events, newest first, without entries another version wrote in a shape this one cannot read."""
+    return [e for e in state.get("events") or []
+            if isinstance(e, list) and len(e) >= 2 and isinstance(e[0], (int, float))]
+
+
+def sentence(entry: list) -> tuple[str, str]:
+    """An event as (what happened, why) in plain words. An event from before 1.0.4 has only its text, shown as it is."""
+    data = entry[2] if len(entry) > 2 and isinstance(entry[2], dict) else {}
+    say = SENTENCES.get(data.get("kind"))
+    if say:
+        try:
+            return say(data)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass  # written by another version: its text still says what happened
+    text = str(entry[1])
+    return text[:1].upper() + text[1:], ""
+
+
 # ----------------------------------------------------------------------------- page
 
 def esc(text) -> str:

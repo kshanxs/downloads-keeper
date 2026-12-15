@@ -31,6 +31,9 @@ Every tick (default 60 s), after making Media/Movies and Media/TV if they are mi
 A torrent or loose item that fails (an app refusing it, a folder that cannot be read) is listed under
 Needs a look and tried again next tick; the others are still handled.
 
+Each tick also asks every app the page shows whether it answers (check_apps), and every step records what it
+did as an event with a kind and its facts, which the page turns into plain sentences (web.sentence).
+
 API keys are looked up again on every tick (web.api_keys), so a key saved on the page works at once.
 """
 
@@ -42,6 +45,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import sys
 import time
@@ -49,6 +53,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import web
@@ -65,6 +70,9 @@ TV_ROOT = ENV("TV_ROOT", "/downloads/Media/TV")
 TV_PROFILE = ENV("TV_PROFILE", "WEB-1080p")
 TV_PROFILE_UHD = ENV("TV_PROFILE_UHD", "WEB-2160p")
 JELLYFIN = ENV("JELLYFIN_URL", "http://jellyfin_server_1:8096").rstrip("/")
+JELLYSEERR = ENV("JELLYSEERR_URL", "http://jellyseerr_server_1:5055").rstrip("/")  # only asked whether it runs
+PYLOAD = ENV("PYLOAD_URL", "http://pyload-ng_web_1:8000").rstrip("/")  # only asked whether it runs
+APP_TIMEOUT = 5  # seconds an app gets to answer the page's "does it run" check
 DOWNLOADS = Path(ENV("DOWNLOADS", "/downloads"))
 REPORT = DOWNLOADS / "Keeper report.md"
 INTERVAL = int(ENV("INTERVAL", "60"))
@@ -289,7 +297,8 @@ def pick_match(parsed_title: str, year: int | None, results: list[dict]) -> dict
 class State:
     def __init__(self, path: Path):
         self.path = path
-        empty = {"torrents": {}, "pyload": {}, "events": [], "needs_look": {}, "fixes": [], "problems": {}, "kept": {}}
+        empty = {"torrents": {}, "pyload": {}, "events": [], "needs_look": {}, "fixes": [], "problems": {}, "kept": {},
+                 "apps": {}}
         self.data = dict(empty)
         if path.exists():
             try:
@@ -301,7 +310,8 @@ class State:
             else:
                 bad = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
                 path.replace(bad)
-                self.event(f"{path.name} was unreadable or not a JSON object: started fresh, the old file is {bad.name}")
+                self.event(f"{path.name} was unreadable or not a JSON object: started fresh, the old file is {bad.name}",
+                           "state_reset", bad=bad.name)
         for k, v in empty.items():  # a field of the wrong type (another version wrote it) starts fresh
             if not isinstance(self.data.get(k), type(v)):
                 self.data[k] = v
@@ -314,14 +324,22 @@ class State:
         tmp.write_text(json.dumps(self.data, indent=1))
         tmp.replace(self.path)
 
-    def event(self, text: str):
+    def event(self, text: str, kind: str = "", **data):
+        """Log `text` and keep it for the page and the report as [time, text, {"kind": kind, ...data}]. The page
+        says it in plain words from `kind` and `data` (web.sentence); events from before 1.0.4 are [time, text]."""
         log(text)
-        self.data["events"] = ([[time.time(), text]] + self.data["events"])[:200]
+        entry = [time.time(), text] + ([{"kind": kind, **data}] if kind else [])
+        self.data["events"] = ([entry] + self.data["events"])[:200]
 
-    def flag(self, key: str, text: str):
-        if self.data["needs_look"].get(key) != text:
-            self.event(f"needs a look: {text}")
-        self.data["needs_look"][key] = text
+    def flag(self, key: str, text: str, kind: str, **data):
+        """Something the owner has to sort by hand: {"text", "kind", "ts", ...data}, shown under Needs you.
+        Before 1.0.4 the value was the text alone."""
+        old = self.data["needs_look"].get(key)
+        same = (old.get("text") if isinstance(old, dict) else old) == text
+        if not same:
+            self.event(f"needs a look: {text}", "needs_look", need=kind, **data)
+        since = old.get("ts") if same and isinstance(old, dict) else None
+        self.data["needs_look"][key] = {"text": text, "kind": kind, "ts": since or time.time(), **data}
 
     def unflag(self, key: str):
         self.data["needs_look"].pop(key, None)
@@ -571,17 +589,19 @@ def handle_torrents(state: State) -> None:
         try:
             sort_torrent(state, t)
         except Exception as e:  # one torrent an app refuses must not hold up the others
-            errors[f"torrent error {t['hash']}"] = f"torrent \"{t['name']}\": {type(e).__name__}: {e} (tried again every run)"
+            errors[f"torrent error {t['hash']}"] = (
+                f"torrent \"{t['name']}\": {type(e).__name__}: {e} (tried again every run)",
+                {"name": t["name"], "source": "torrent", "detail": f"{type(e).__name__}: {e}"})
     set_errors(state, "torrent error ", errors)
 
 
-def set_errors(state: State, prefix: str, errors: dict[str, str]) -> None:
-    """Needs a look lists exactly these errors among its `prefix` entries: an item that ran fine or is gone
-    drops its entry."""
+def set_errors(state: State, prefix: str, errors: dict[str, tuple[str, dict]]) -> None:
+    """Needs a look lists exactly these errors (key -> (text, facts)) among its `prefix` entries: an item that ran
+    fine or is gone drops its entry."""
     for key in [k for k in state.data["needs_look"] if k.startswith(prefix) and k not in errors]:
         state.unflag(key)
-    for key, text in errors.items():
-        state.flag(key, text)
+    for key, (text, facts) in errors.items():
+        state.flag(key, text, "error", **facts)
 
 
 def sort_torrent(state: State, t: dict) -> None:
@@ -596,7 +616,8 @@ def sort_torrent(state: State, t: dict) -> None:
             return  # magnet without metadata yet
         dropped = unwant_blocked(t)
         if dropped:
-            state.event(f"unticked in \"{t['name']}\": {', '.join(dropped[:5])}")
+            state.event(f"unticked in \"{t['name']}\": {', '.join(dropped[:5])}", "unticked", name=t["name"],
+                        files=dropped[:5], count=len(dropped))
         if t["category"] and radarr_grabbed(h):
             seen[h] = {"name": t["name"], "status": "radarr", "ts": time.time()}
             set_share_limits(h)
@@ -613,29 +634,33 @@ def sort_torrent(state: State, t: dict) -> None:
                 rec["seriesId"] = ensure_series(m, t["name"])
             except urllib.error.HTTPError as e:
                 rec["status"] = "other"
-                state.flag(h, f"torrent \"{t['name']}\": could not add {m['title']} to Sonarr ({e.code})")
+                state.flag(h, f"torrent \"{t['name']}\": could not add {m['title']} to Sonarr ({e.code})",
+                           "add_failed", name=t["name"], source="torrent", app="Sonarr", title=m["title"], code=e.code)
                 state.save()
                 return
             rec["series"] = m["title"]
             if t["category"] != TV_CATEGORY:
                 set_location(h, TV_DL_DIR)
             set_share_limits(h)
-            state.event(f"TV torrent: {t['name']} -> {m['title']}")
+            state.event(f"TV torrent: {t['name']} -> {m['title']}", "show_added", name=t["name"], title=m["title"])
             state.save()
             return
         if c["kind"] == "look":
-            state.flag(h, f"torrent \"{t['name']}\": {c['why']}")
+            state.flag(h, f"torrent \"{t['name']}\": {c['why']}", "unmatched", name=t["name"], source="torrent",
+                       app="Radarr", detail=c["why"])
         for f, m in c["files"].items():
             try:
                 rec["files"][f]["movieId"] = ensure_movie(m, f"{t['name']} {f}")
             except urllib.error.HTTPError as e:
-                state.flag(h, f"torrent \"{t['name']}\": could not add {m['title']} to Radarr ({e.code})")
+                state.flag(h, f"torrent \"{t['name']}\": could not add {m['title']} to Radarr ({e.code})",
+                           "add_failed", name=t["name"], source="torrent", app="Radarr", title=m["title"], code=e.code)
         if c["files"]:
             if t["category"] != CATEGORY:
                 set_location(h, MOVIES_DL_DIR)
             set_share_limits(h)
-            titles = ", ".join(f"{m['title']} ({m['year']})" for m in c["files"].values())
-            state.event(f"movie torrent: {t['name']} -> {titles}")
+            titles = movie_titles(c["files"].values())
+            state.event(f"movie torrent: {t['name']} -> {', '.join(titles)}", "movie_added", name=t["name"],
+                        titles=titles)
         state.save()
     if rec.get("status") == "tv":
         handle_tv_completion(state, t, rec)
@@ -647,7 +672,7 @@ def sort_torrent(state: State, t: dict) -> None:
     rec.setdefault("completed", time.time())
     if "import" not in rec:
         if radarr_imported(h):
-            finish(state, h, rec, "imported by Radarr")
+            finish(state, h, rec, "imported by Radarr", app="Radarr", by="app")
             return
         if time.time() - rec["completed"] < RADARR_GRACE:
             return
@@ -667,7 +692,7 @@ def handle_tv_completion(state: State, t: dict, rec: dict) -> None:
     rec.setdefault("completed", time.time())
     if "import" not in rec:
         if arr_history(sonarr, h, "downloadFolderImported"):
-            finish(state, h, rec, "imported by Sonarr")
+            finish(state, h, rec, "imported by Sonarr", app="Sonarr", by="app")
             return
         if time.time() - rec["completed"] < RADARR_GRACE:
             return
@@ -690,20 +715,23 @@ def follow_import(state: State, t: dict, rec: dict, app: str, start) -> None:
         status, why = import_status(job)
         if status == "running":
             if time.time() - job["posted"] > IMPORT_NOTE:
-                state.flag(h, f"torrent \"{t['name']}\": {app} is still importing it")
+                state.flag(h, f"torrent \"{t['name']}\": {app} is still importing it", "still_importing",
+                           name=t["name"], source="torrent", app=app)
             return
         problems = job["problems"] + ([why] if why else [])
         n = imported(job) if status == "completed" else 0
         del rec["import"]  # only now: had Radarr not answered, the next run asks again
     if n:
         what = "movie(s)" if app == "Radarr" else "episode file(s)"
-        finish(state, h, rec, f"imported {n} {what}" + (f" ({'; '.join(problems[:3])})" if problems else ""))
+        finish(state, h, rec, f"imported {n} {what}" + (f" ({'; '.join(problems[:3])})" if problems else ""),
+               app=app, by="keeper", count=n, notes=problems[:3])
         return
     if app == "Radarr":
         rec["status"] = "look"
     rec["tries"] = rec.get("tries", 0) + 1
     why = "; ".join(problems[:3]) or f"{app} imported nothing"
-    state.flag(h, f"torrent \"{t['name']}\": {'TV ' if app == 'Sonarr' else ''}import failed: {why}")
+    state.flag(h, f"torrent \"{t['name']}\": {'TV ' if app == 'Sonarr' else ''}import failed: {why}", "import_failed",
+               name=t["name"], source="torrent", app=app, detail=why)
     if rec["tries"] >= 3:
         rec["status"] = "done"
 
@@ -782,7 +810,8 @@ def enforce_seed_time(state: State) -> None:
         if not t["stopped"]:
             if time_up:
                 transmission("torrent-stop", write=True, ids=[t["hash"]])
-                state.event(f"seeding time reached, stopped: {t['name']}")
+                state.event(f"seeding time reached, stopped: {t['name']}", "seed_stopped", name=t["name"],
+                            days=round(SEED_MINUTES / 1440, 1))
             continue
         if not (time_up or t["ratio"] >= RATIO):
             continue  # paused by hand, not finished seeding: leave it
@@ -795,16 +824,25 @@ def enforce_seed_time(state: State) -> None:
             if not DRY_RUN:
                 state.data["kept"][t["hash"]] = {"name": t["name"], "path": t["content_path"], "files": lost, "ts": now}
             state.event(f"finished seeding, removed from Transmission; its files stay in Torrents/ "
-                        f"({len(lost)} not in Media): {t['name']}")
+                        f"({len(lost)} not in Media): {t['name']}", "seed_done", name=t["name"], kept=len(lost))
         else:
-            state.event(f"finished seeding, removed from Transmission (library copy kept): {t['name']}")
+            state.event(f"finished seeding, removed from Transmission (library copy kept): {t['name']}", "seed_done",
+                        name=t["name"], kept=0)
 
 
-def finish(state: State, h: str, rec: dict, how: str) -> None:
+def movie_titles(matches) -> list[str]:
+    """'Title (Year)' for each match, each once (a movie in two parts is one title)."""
+    return list(dict.fromkeys(f"{m['title']} ({m['year']})" if m.get("year") else m["title"] for m in matches))
+
+
+def finish(state: State, h: str, rec: dict, how: str, **data) -> None:
+    """A torrent is in the library. `data` says which app imported it (app) and whether it did so on its own
+    (by="app") or because the keeper asked (by="keeper")."""
     rec["status"] = "done"
     rec["finished"] = time.time()
     state.unflag(h)
-    state.event(f"sorted: {rec['name']} - {how}")
+    titles = movie_titles((rec.get("files") or {}).values()) or ([rec["series"]] if rec.get("series") else [])
+    state.event(f"sorted: {rec['name']} - {how}", "imported", name=rec["name"], titles=titles, source="torrent", **data)
 
 
 # ----------------------------------------------------------------------------- loose items (pyLoad output) and tidy
@@ -856,7 +894,8 @@ def start_loose_import(state: State, p: Path) -> bool:
     files = [f for f in tree_files(p) if is_video(f.name)]
     vids = main_videos([{"name": str(f.relative_to(p.parent)), "size": f.stat().st_size} for f in files])
     if links and (vids or any(is_video(f.name) for f in links)):  # Radarr and Sonarr would follow them
-        state.flag(p.name, f"loose download \"{p.name}\": holds symlinks, so it was not imported (moved to Files/)")
+        state.flag(p.name, f"loose download \"{p.name}\": holds symlinks, so it was not imported (moved to Files/)",
+                   "symlinks", name=p.name, source="loose")
         return False
     if not vids:
         return False
@@ -864,10 +903,11 @@ def start_loose_import(state: State, p: Path) -> bool:
     if c["kind"] == "other":
         return False
     if c["kind"] == "look" and not c["files"]:
-        state.flag(p.name, f"loose download \"{p.name}\": {c['why']} (moved to Files/)")
+        state.flag(p.name, f"loose download \"{p.name}\": {c['why']} (moved to Files/)", "unmatched",
+                   name=p.name, source="loose", app="Radarr", detail=c["why"])
         return False
     if c["kind"] == "tv":
-        titles = c["series"]["title"]
+        app, titles = "Sonarr", [c["series"]["title"]]
         job, problems = sonarr_import(str(p), ensure_series(c["series"], p.name), None, "move")
     else:
         by_file = {}
@@ -875,15 +915,17 @@ def start_loose_import(state: State, p: Path) -> bool:
             mid = ensure_movie(m, f"{p.name} {rel}")
             by_file[str(p.parent / rel)] = mid
             by_file[os.path.basename(rel)] = mid
-        titles = ", ".join(f"{m['title']} ({m['year']})" for m in c["files"].values())
+        app, titles = "Radarr", movie_titles(c["files"].values())
         job, problems = manual_import(str(p), by_file, None, "move")
     if not job:
         what = "TV import" if c["kind"] == "tv" else "import"
-        state.flag(p.name, f"loose download \"{p.name}\": {what} failed: {'; '.join(problems[:3])} (moved to Files/)")
+        why = "; ".join(problems[:3])
+        state.flag(p.name, f"loose download \"{p.name}\": {what} failed: {why} (moved to Files/)", "import_failed",
+                   name=p.name, source="loose", app=app, detail=why)
         return False
     job.update(titles=titles, look=c["why"] if c["kind"] == "look" else "")
     state.data["pyload"][p.name] = job
-    log(f"asked {job['app']} to import {p.name} -> {titles}")
+    log(f"asked {job['app']} to import {p.name} -> {', '.join(titles)}")
     return True
 
 
@@ -891,7 +933,7 @@ def follow_loose_import(state: State, name: str, job: dict) -> None:
     """A pyLoad download's import, looked at once per run without waiting. Once it completed, what Radarr or
     Sonarr left moves into Files/. When it failed, the item stays in Downloads (part of it may have moved) and
     stays listed until it is gone."""
-    imports, p = state.data["pyload"], DOWNLOADS / name
+    imports, p, app = state.data["pyload"], DOWNLOADS / name, job["app"]
     if "failed" in job:
         if not os.path.lexists(p):
             del imports[name]
@@ -900,31 +942,37 @@ def follow_loose_import(state: State, name: str, job: dict) -> None:
     status, why = import_status(job)
     if status == "running":
         if time.time() - job["posted"] > IMPORT_NOTE:
-            state.flag(name, f"loose download \"{name}\": {job['app']} is still importing it")
+            state.flag(name, f"loose download \"{name}\": {app} is still importing it", "still_importing",
+                       name=name, source="loose", app=app)
         return
     if status == "failed":
         job["failed"] = why
-        state.flag(name, f"loose download \"{name}\": {why}. It stays in Downloads, since {job['app']} may "
-                         "have moved part of it")
+        state.flag(name, f"loose download \"{name}\": {why}. It stays in Downloads, since {app} may have moved part "
+                         "of it", "import_failed", name=name, source="loose", app=app, detail=why, left="Downloads")
         return
     n = imported(job)
     del imports[name]  # only now: had Radarr not answered, the next run asks again
     state.unflag(name)
+    titles = job["titles"] if isinstance(job["titles"], list) else [job["titles"]]  # 1.0.3 kept one string
     if n:
-        episodes = f" ({n} episode file(s))" if job["app"] == "Sonarr" else ""
-        state.event(f"sorted: {name} -> {job['titles']}{episodes}")
+        episodes = f" ({n} episode file(s))" if app == "Sonarr" else ""
+        state.event(f"sorted: {name} -> {', '.join(titles)}{episodes}", "imported", name=name, titles=titles,
+                    source="loose", app=app, by="keeper", count=n)
         if job["look"]:
-            state.flag(name, f"loose download \"{name}\": {job['look']} (rest moved to Files/)")
+            state.flag(name, f"loose download \"{name}\": {job['look']} (rest moved to Files/)", "unmatched",
+                       name=name, source="loose", app=app, detail=job["look"])
     else:
-        why = "; ".join(job["problems"][:3]) or f"{job['app']} imported nothing"
-        state.flag(name, f"loose download \"{name}\": import failed: {why} (moved to Files/)")
+        why = "; ".join(job["problems"][:3]) or f"{app} imported nothing"
+        state.flag(name, f"loose download \"{name}\": import failed: {why} (moved to Files/)", "import_failed",
+                   name=name, source="loose", app=app, detail=why)
     if os.path.lexists(p):
         remove_empty_dirs(p)  # anything Radarr or Sonarr left (nfo, notes, photos) moves into Files/
     if os.path.lexists(p):
-        move_to_files(state, p)
+        move_to_files(state, p, "leftover" if n else "look")
 
 
-def move_to_files(state: State, p: Path) -> None:
+def move_to_files(state: State, p: Path, why: str) -> None:
+    """`why`: leftover (what an import left), look (it could not be imported) or other (not a movie or show)."""
     files_dir = DOWNLOADS / "Files"
     stem, suffix = (p.stem, p.suffix) if p.is_file() else (p.name, "")
     dest = files_dir / p.name
@@ -934,7 +982,7 @@ def move_to_files(state: State, p: Path) -> None:
         i += 1
     if not DRY_RUN:
         shutil.move(str(p), str(dest))
-    state.event(f"moved loose item into Files/: {p.name}")
+    state.event(f"moved loose item into Files/: {p.name}", "to_files", name=p.name, dest=dest.name, why=why)
 
 
 def within(path: str, folder: str) -> bool:
@@ -950,6 +998,11 @@ def held_by_torrent(p: Path, held: list[tuple[str, bool]]) -> bool:
     return any(within(path, item) or (data and within(item, path)) for path, data in held)
 
 
+def loose_error(name: str, e: Exception) -> tuple[str, dict]:
+    return (f"loose download \"{name}\": {type(e).__name__}: {e} (tried again every run)",
+            {"name": name, "source": "loose", "detail": f"{type(e).__name__}: {e}"})
+
+
 def tidy(state: State) -> None:
     held = [(os.path.normpath(t[k]), k == "content_path")
             for t in (qbit("/torrents/info") or []) + torrents() for k in ("content_path", "save_path") if t.get(k)]
@@ -959,7 +1012,7 @@ def tidy(state: State) -> None:
         try:
             follow_loose_import(state, name, job)
         except Exception as e:  # Radarr or Sonarr not answering: asked again next run
-            errors[f"loose error {name}"] = f"loose download \"{name}\": {type(e).__name__}: {e} (tried again every run)"
+            errors[f"loose error {name}"] = loose_error(name, e)
     now = time.time()
     for p in list(DOWNLOADS.iterdir()):
         if p.name in LAYOUT or p.name.startswith(".") or p.name in imports:
@@ -972,9 +1025,9 @@ def tidy(state: State) -> None:
             continue
         try:
             if not start_loose_import(state, p) and os.path.lexists(p):
-                move_to_files(state, p)
+                move_to_files(state, p, "look" if p.name in state.data["needs_look"] else "other")
         except Exception as e:  # one item an app refuses, or that cannot be read or moved, must not stop the rest
-            errors[f"loose error {p.name}"] = f"loose download \"{p.name}\": {type(e).__name__}: {e} (tried again every run)"
+            errors[f"loose error {p.name}"] = loose_error(p.name, e)
     set_errors(state, "loose error ", errors)
 
 
@@ -996,20 +1049,20 @@ def fix_settings(state: State) -> None:
     if KEYS.get("sonarr"):
         checks.append(("Sonarr", fix_sonarr))
     checks += [("Prowlarr", check_prowlarr), ("Jellyfin", check_jellyfin)]
-    fixes, failed = [], []
+    fixes, failed = [], []  # fixes: (text for the log, kind, facts for the page), see State.event
     for app, check in checks:
         try:
             fixes += check(state)
         except Exception as e:
             failed.append(f"{app}: {type(e).__name__}: {e}")
-    for f in fixes:
-        state.event(f)
-    state.data["fixes"] = ([[time.time(), f] for f in fixes] + state.data["fixes"])[:50]
+    for text, kind, data in fixes:
+        state.event(text, kind, **data)
+    state.data["fixes"] = ([[time.time(), text] for text, _, _ in fixes] + state.data["fixes"])[:50]
     if failed:
         raise RuntimeError("; ".join(failed))
 
 
-def fix_qbittorrent(state: State) -> list[str]:
+def fix_qbittorrent(state: State) -> list[tuple[str, str, dict]]:
     prefs = qbit("/app/preferences") or {}
     want = {"save_path": TORRENTS_DIR, "temp_path_enabled": True, "temp_path": INCOMPLETE_DIR, "auto_tmm_enabled": True,
             "category_changed_tmm_enabled": True, "torrent_changed_tmm_enabled": True, "upnp": False}
@@ -1018,10 +1071,10 @@ def fix_qbittorrent(state: State) -> list[str]:
     if not bad:
         return []
     qbit("/app/setPreferences", {"json": json.dumps(bad)})
-    return [f"qBittorrent settings put back: {', '.join(bad)}"]
+    return [(f"qBittorrent settings put back: {', '.join(bad)}", "settings", {"app": "qBittorrent", "keys": list(bad)})]
 
 
-def fix_transmission(state: State) -> list[str]:
+def fix_transmission(state: State) -> list[tuple[str, str, dict]]:
     sess = transmission("session-get")
     want = {"download-dir": TORRENTS_DIR, "incomplete-dir": INCOMPLETE_DIR, "incomplete-dir-enabled": True,
             "seedRatioLimited": True, "seedRatioLimit": RATIO, "port-forwarding-enabled": False,
@@ -1030,60 +1083,66 @@ def fix_transmission(state: State) -> list[str]:
     if not bad:
         return []
     transmission("session-set", write=True, **bad)
-    return [f"Transmission settings put back: {', '.join(bad)}"]
+    return [(f"Transmission settings put back: {', '.join(bad)}", "settings", {"app": "Transmission", "keys": list(bad)})]
 
 
-def fix_radarr(state: State) -> list[str]:
+def fix_radarr(state: State) -> list[tuple[str, str, dict]]:
     fixes = fix_clients("Radarr", radarr, "movieDirectory", "movieCategory", MOVIES_DL_DIR)
     roots = radarr("GET", "/rootfolder") or []
     paths = {os.path.normpath(r["path"]): r for r in roots}
     if MOVIE_ROOT not in paths and not DRY_RUN:
         radarr("POST", "/rootfolder", {"path": MOVIE_ROOT})
-        fixes.append("Radarr root folder Media/Movies re-added")
+        fixes.append(("Radarr root folder Media/Movies re-added", "root_added",
+                      {"app": "Radarr", "folder": "Media/Movies"}))
     movies = radarr("GET", "/movie") or []
     for p, r in paths.items():
         if p != MOVIE_ROOT and not any(os.path.normpath(m["path"]).startswith(p + "/") for m in movies) and not DRY_RUN:
             radarr("DELETE", f"/rootfolder/{r['id']}")
-            fixes.append(f"Radarr extra root folder {p} removed")
+            fixes.append((f"Radarr extra root folder {p} removed", "root_removed", {"app": "Radarr", "folder": p}))
     return fixes
 
 
-def fix_sonarr(state: State) -> list[str]:
+def fix_sonarr(state: State) -> list[tuple[str, str, dict]]:
     fixes = fix_clients("Sonarr", sonarr, "tvDirectory", "tvCategory", TV_DL_DIR)
     if not any(os.path.normpath(r["path"]) == TV_ROOT for r in sonarr("GET", "/rootfolder") or []) and not DRY_RUN:
         sonarr("POST", "/rootfolder", {"path": TV_ROOT})
-        fixes.append("Sonarr root folder Media/TV re-added")
+        fixes.append(("Sonarr root folder Media/TV re-added", "root_added", {"app": "Sonarr", "folder": "Media/TV"}))
     return fixes
 
 
-def check_prowlarr(state: State) -> list[str]:
+def check_prowlarr(state: State) -> list[tuple[str, str, dict]]:
     """Umbrel's Prowlarr app ships FlareSolverr, and an app update brings it back: noted once each time."""
     if not KEYS.get("prowlarr"):
         return []
     try:
         proxy = bool(http("GET", f"{PROWLARR}/api/v1/indexerproxy", headers={"X-Api-Key": KEYS["prowlarr"]}))
     except (urllib.error.URLError, OSError) as e:
-        return [f"Prowlarr not reachable for the check: {e}"]
-    fixes = ["NOTE: Prowlarr has an indexer proxy (FlareSolverr) again; remove it if unused"] \
+        return [(f"Prowlarr not reachable for the check: {e}", "check_failed", {"app": "Prowlarr", "error": str(e)})]
+    fixes = [("NOTE: Prowlarr has an indexer proxy (FlareSolverr) again; remove it if unused", "indexer_proxy", {})] \
         if proxy and not state.data.get("indexer_proxy") else []
     state.data["indexer_proxy"] = proxy
     return fixes
 
 
-def check_jellyfin(state: State) -> list[str]:
+def check_jellyfin(state: State) -> list[tuple[str, str, dict]]:
+    """A Jellyfin library on all of Downloads: noted once each time it appears; the page lists it while it lasts."""
     if not KEYS.get("jellyfin"):
+        state.data.pop("jellyfin_all_downloads", None)  # without a key nothing is known about the libraries
         return []
     try:
         libs = jellyfin("GET", "/Library/VirtualFolders") or []
     except (urllib.error.URLError, OSError) as e:
-        return [f"Jellyfin not reachable for the check: {e}"]
-    locs = [l for v in libs for l in v.get("Locations", [])]
-    return ["WARNING: a Jellyfin library points at all of Downloads again"] if "/downloads" in locs else []
+        return [(f"Jellyfin not reachable for the check: {e}", "check_failed", {"app": "Jellyfin", "error": str(e)})]
+    whole = "/downloads" in [l for v in libs for l in v.get("Locations", [])]
+    fixes = [("WARNING: a Jellyfin library points at all of Downloads again", "jellyfin_library", {})] \
+        if whole and not state.data.get("jellyfin_all_downloads") else []
+    state.data["jellyfin_all_downloads"] = whole
+    return fixes
 
 
-def fix_clients(app: str, arr, dir_field: str, cat_field: str, folder: str) -> list[str]:
+def fix_clients(app: str, arr, dir_field: str, cat_field: str, folder: str) -> list[tuple[str, str, dict]]:
     """Radarr/Sonarr download through Transmission only (into `folder`); qBittorrent stays disabled there.
-    Umbrel's media-app configurator can re-add or reset these clients."""
+    Umbrel's media-app configurator can re-add or reset these clients. Returns fix_settings' fixes."""
     fixes = []
     for d in arr("GET", "/downloadclient") or []:
         fields = {f["name"]: f for f in d["fields"]}
@@ -1093,23 +1152,16 @@ def fix_clients(app: str, arr, dir_field: str, cat_field: str, folder: str) -> l
             d["enable"] = True
             fields[dir_field]["value"] = folder
             fields[cat_field]["value"] = ""
-            fixes.append(f"{app}: Transmission client put back (enabled, {folder})")
+            fixes.append((f"{app}: Transmission client put back (enabled, {folder})", "client",
+                          {"app": app, "client": "Transmission", "folder": folder}))
         elif d["implementation"] == "QBittorrent" and d["enable"]:
             d["enable"] = False
-            fixes.append(f"{app}: qBittorrent client disabled again")
+            fixes.append((f"{app}: qBittorrent client disabled again", "client", {"app": app, "client": "qBittorrent"}))
         else:
             continue
         if not DRY_RUN:
             arr("PUT", f"/downloadclient/{d['id']}", d)
     return fixes
-
-
-def human(n: float) -> str:
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
-            return f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} PB"
 
 
 def du(p: Path) -> int:
@@ -1132,7 +1184,8 @@ def report(state: State) -> None:
     lines = ["# Downloads keeper report", "", f"Updated {time.strftime('%Y-%m-%d %H:%M')} (every hour).", ""]
     lines += ["## Needs a look", ""]
     looks = state.data["needs_look"]
-    lines += [f"- {v}" for v in looks.values()] or ["Nothing. Everything was sorted."]
+    lines += [f"- {v.get('text', '') if isinstance(v, dict) else v}" for v in looks.values()] \
+        or ["Nothing. Everything was sorted."]
     lines += ["", "In Radarr, use Wanted → Manual Import (or Activity → Queue) to sort these by hand.", ""]
     kept = {h: k for h, k in state.data["kept"].items() if os.path.lexists(k["path"])}
     if not DRY_RUN:
@@ -1147,10 +1200,9 @@ def report(state: State) -> None:
             lines.append(f"- {os.path.relpath(k['path'], DOWNLOADS)}: {', '.join(names[:10])}{more}")
         lines.append("")
     lines += ["## Space", "", "| Folder | Size |", "|---|---|"]
-    for name in ("Media", "Torrents", "Files"):
-        p = DOWNLOADS / name
-        if p.exists():
-            lines.append(f"| {name} | {human(du(p))} |")
+    space = {name: du(DOWNLOADS / name) for name in ("Media", "Torrents", "Files") if (DOWNLOADS / name).exists()}
+    state.data["space"] = space  # the page shows these next to the folders
+    lines += [f"| {name} | {web.human(size)} |" for name, size in space.items()]
     lines += ["", "Torrents/Movies and Media/Movies share the same files (hardlinks), so a seeding movie takes space once.", ""]
     old = []
     cutoff = time.time() - 90 * 86400
@@ -1162,14 +1214,67 @@ def report(state: State) -> None:
                     old.append(p.name)
             except OSError:
                 pass
+    state.data["old_files"] = len(old)
     lines += ["## Old items in Files/ (untouched 90+ days, delete if you no longer need them)", ""]
     lines += [f"- {n}" for n in sorted(old)[:50]] or ["None."]
     lines += ["", "## Recent activity", ""]
-    lines += [f"- {time.strftime('%m-%d %H:%M', time.localtime(ts))} {t}" for ts, t in state.data["events"][:30]] or ["None yet."]
+    lines += [f"- {time.strftime('%m-%d %H:%M', time.localtime(e[0]))} {web.sentence(e)[0]}"
+              for e in web.events(state.data)[:30]] or ["None yet."]
     text = "\n".join(lines) + "\n"
     if not DRY_RUN:
         web.atomic_write(web.REPORT_FILE, text, 0o644)  # the page shows only this copy
         web.atomic_write(REPORT, text, 0o644)  # a rename replaces whatever is at the path; a symlink is not followed
+
+
+# ----------------------------------------------------------------------------- the apps, for the page
+
+def app_checks() -> dict[str, tuple[str, dict | None]]:
+    """app -> (an address that answers while it runs, its key as a header; None for an app the keeper needs no key
+    for). An empty address means it is not installed (QBIT_URL is empty then)."""
+    def key(app: str) -> dict:
+        return {"X-Api-Key": KEYS.get(app, "")}
+    return {
+        "transmission": (TRANSMISSION, None),
+        "radarr": (f"{RADARR}/api/v3/system/status", key("radarr")),
+        "sonarr": (f"{SONARR}/api/v3/system/status", key("sonarr")),
+        "prowlarr": (f"{PROWLARR}/api/v1/system/status", key("prowlarr")),
+        "jellyfin": (f"{JELLYFIN}/System/Info", {"Authorization": f'MediaBrowser Token="{KEYS.get("jellyfin", "")}"'}),
+        "qbittorrent": (QBIT and f"{QBIT}/api/v2/app/version", None),
+        "jellyseerr": (JELLYSEERR and f"{JELLYSEERR}/api/v1/status", None),
+        "pyload": (PYLOAD, None),
+    }
+
+
+def app_state(app: str, url: str, headers: dict | None) -> dict:
+    """{"state": ok | no_key | bad_key | down | absent, "detail": why} from one request. Any answer means the app
+    runs, except 401 or 403 from an app that needs a key (its key is missing or wrong) and a 5xx (it is starting
+    or broken). A name Docker cannot resolve means the app is not installed, or stopped."""
+    if not url:
+        return {"state": "absent", "detail": "not installed"}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=APP_TIMEOUT):
+            return {"state": "ok", "detail": ""}
+    except urllib.error.HTTPError as e:
+        e.close()
+        if headers is not None and e.code in (401, 403):
+            return {"state": "bad_key" if KEYS.get(app) else "no_key", "detail": f"HTTP {e.code}"}
+        if e.code >= 500:
+            return {"state": "down", "detail": f"HTTP {e.code}"}
+        return {"state": "ok", "detail": ""}
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, socket.gaierror):
+            return {"state": "absent", "detail": "not found on Umbrel's network"}
+        return {"state": "down", "detail": str(getattr(e.reason, "strerror", None) or e.reason)}
+    except (OSError, ValueError) as e:  # a timeout while reading, a malformed address
+        return {"state": "down", "detail": str(e) or type(e).__name__}
+
+
+def check_apps(state: State) -> None:
+    """Whether each app the page shows answers, asked all at once so a hung app costs one timeout."""
+    checks = app_checks()
+    with ThreadPoolExecutor(len(checks)) as pool:
+        found = pool.map(lambda item: (item[0], app_state(item[0], *item[1])), checks.items())
+        state.data["apps"] = dict(found)
 
 
 # ----------------------------------------------------------------------------- main loop
@@ -1185,7 +1290,8 @@ def tick(state: State, hourly=()) -> None:
     KEYS.update({app: key for app, (key, _) in web.api_keys().items()})
     web.write_recyclarr_secrets(KEYS)
     problems = state.data["problems"]  # step -> its latest failure; a step that runs fine clears its entry
-    steps = [("Creating Media/Movies and Media/TV", make_library_roots)]  # with or without a Radarr key
+    steps = [("Creating Media/Movies and Media/TV", make_library_roots),  # with or without a Radarr key
+             ("Checking the apps", check_apps)]  # the page shows which apps answer, also without a Radarr key
     if KEYS["radarr"]:
         problems.pop("Radarr API key", None)
         steps += [("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),

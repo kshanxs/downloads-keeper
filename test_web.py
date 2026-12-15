@@ -261,6 +261,9 @@ class Tick(DataDir):
             patch = mock.patch.object(keeper, name, str(web.DATA / name))
             patch.start()
             self.addCleanup(patch.stop)
+        patch = mock.patch.object(keeper, "check_apps")  # asks the real apps over the network
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_without_radarr_key_nothing_runs_and_the_page_says_why(self):
         state = keeper.State(web.STATE_FILE)
@@ -268,6 +271,7 @@ class Tick(DataDir):
                 mock.patch.object(keeper, "handle_torrents") as handle:
             keeper.tick(state, hourly=HOURLY)
         handle.assert_not_called()
+        keeper.check_apps.assert_called_once_with(state)  # the page still learns which apps answer
         saved = json.loads(web.STATE_FILE.read_text())
         self.assertIn("Radarr API key", saved["problems"])
         self.assertTrue(saved["last_run"])
@@ -368,6 +372,72 @@ class BadInput(DataDir):
 
     def test_a_table_of_only_a_separator_line_renders(self):
         self.assertIn("<p>after</p>", web.markdown("## Space\n\n|---|---|\n\nafter\n"))
+
+
+class Sentences(unittest.TestCase):
+    """Each kind of event the keeper records, as the page says it."""
+
+    CASES = [  # (event data, what happened, part of why)
+        (dict(kind="unticked", name="Dune.2021", files=["setup.exe", "a.lnk"], count=3),
+         "Unticked 3 files in Dune.2021: setup.exe, a.lnk and 1 more", "malware"),
+        (dict(kind="movie_added", name="Dune.2021.2160p", titles=["Dune (2021)"]),
+         "Recognised Dune.2021.2160p as Dune (2021) and handed it to Radarr", "until ratio 2 or 7 days"),
+        (dict(kind="show_added", name="Severance.S02", title="Severance"),
+         "Recognised Severance.S02 as Severance and handed it to Sonarr", "Torrents/TV"),
+        (dict(kind="imported", name="Dune.2021", titles=["Dune (2021)"], source="torrent", app="Radarr", by="app"),
+         "Radarr imported Dune (2021) into Media/Movies", "hardlink"),
+        (dict(kind="imported", name="Pack", titles=["A (2020)", "B (2021)"], source="torrent", app="Radarr",
+              by="keeper", count=2, notes=["c.mkv: not a movie"]),
+         "Imported A (2020) and B (2021) into Media/Movies through Radarr", "3 minutes"),
+        (dict(kind="imported", name="Show.S01", titles=["Show"], source="loose", app="Sonarr", by="keeper", count=8),
+         "Moved 8 episode files of Show from Downloads into Media/TV through Sonarr", "pyLoad"),
+        (dict(kind="seed_stopped", name="X", days=7), "Stopped seeding X", "7 days"),
+        (dict(kind="seed_done", name="X", kept=0), "Removed X from Transmission after seeding", "library copy stays"),
+        (dict(kind="seed_done", name="X", kept=2),
+         "Removed X from Transmission after seeding, and left its files in Torrents/", "no copy of 2 files"),
+        (dict(kind="to_files", name="notes.txt", dest="notes (2).txt", why="other"),
+         "Moved notes.txt into Files/ as notes (2).txt", "not a movie or show"),
+        (dict(kind="needs_look", need="unmatched", name="X", app="Radarr", detail="has a year but no movie matched"),
+         "Could not sort X", "found no match for its name"),
+        (dict(kind="settings", app="Transmission", keys=["seedRatioLimited", "seedRatioLimit", "download-dir"]),
+         "Put back Transmission's seeding ratio and download folder", "Umbrel's media set-up"),
+        (dict(kind="client", app="Sonarr", client="qBittorrent"), "Turned qBittorrent off in Sonarr again",
+         "through Transmission"),
+        (dict(kind="client", app="Radarr", client="Transmission", folder="/downloads/Torrents/Movies"),
+         "Put back Radarr's Transmission download client, saving to Torrents/Movies", "Umbrel's media set-up"),
+        (dict(kind="root_added", app="Radarr", folder="Media/Movies"), "Put back Media/Movies as Radarr's root folder",
+         "files the library there"),
+        (dict(kind="root_removed", app="Radarr", folder="/downloads/movies"), "Removed movies from Radarr's root folders",
+         "No movie was in it"),
+        (dict(kind="indexer_proxy"), "Prowlarr has an indexer proxy (FlareSolverr) again", "Prowlarr > Settings > Indexers"),
+        (dict(kind="jellyfin_library"), "A Jellyfin library points at all of Downloads", "Media/Movies"),
+        (dict(kind="check_failed", app="Prowlarr", error="timed out"), "Could not reach Prowlarr for the hourly check",
+         "timed out"),
+        (dict(kind="state_reset", bad="state.json.bad-1"),
+         "Set an unreadable state.json aside as state.json.bad-1 and started fresh", "files are untouched"),
+    ]
+
+    def test_every_kind_reads_as_a_sentence(self):
+        self.assertEqual({d["kind"] for d, _, _ in self.CASES}, set(web.SENTENCES))
+        for data, what, why in self.CASES:
+            with self.subTest(kind=data["kind"], what=what):
+                got_what, got_why = web.sentence([1, "raw text", data])
+                self.assertEqual(got_what, what)
+                self.assertIn(why, got_why)
+
+    def test_an_event_from_before_or_from_another_version_reads_as_its_text(self):
+        self.assertEqual(web.sentence([1, "sorted: X - imported by Radarr"]), ("Sorted: X - imported by Radarr", ""))
+        self.assertEqual(web.sentence([1, "raw text", {"kind": "imported"}]), ("Raw text", ""))  # facts missing
+        self.assertEqual(web.sentence([1, "raw text", {"kind": "a later kind"}]), ("Raw text", ""))
+
+    def test_entries_in_a_shape_it_cannot_read_are_skipped(self):
+        self.assertEqual(web.events({"events": [[2, "b", {}], "junk", [None, "x"], [1], [1, "a"]]}),
+                         [[2, "b", {}], [1, "a"]])
+        self.assertEqual(web.events({"events": None}), [])
+
+    def test_the_words_use_the_keepers_own_limits(self):
+        self.assertEqual((web.SEED_RATIO, web.SEED_MINUTES, web.RADARR_GRACE, web.IMPORT_NOTE),
+                         (keeper.RATIO, keeper.SEED_MINUTES, keeper.RADARR_GRACE, keeper.IMPORT_NOTE))
 
 
 if __name__ == "__main__":

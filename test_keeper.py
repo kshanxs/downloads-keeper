@@ -2,10 +2,13 @@
 
 import os
 import shutil
+import socket
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +61,14 @@ class FakeArr:
         if path == "/history":
             return {"records": []}
         return {}
+
+
+def page_words(state: keeper.State, key: str) -> tuple[str, str, str]:
+    """How the page says a Needs a look entry: what the activity list says appeared, why, and where to fix it."""
+    look = state.data["needs_look"][key]
+    event = next(e for e in state.data["events"]
+                 if len(e) > 2 and e[2]["kind"] == "needs_look" and e[2].get("name") == look["name"])
+    return (web.sentence(event)[0], *web.look_reason(look["kind"], look))
 
 
 class TV(unittest.TestCase):
@@ -214,6 +225,9 @@ class Downloads(unittest.TestCase):
             patch = mock.patch.object(keeper, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        patch = mock.patch.object(keeper, "check_apps")  # asks the real apps over the network
+        patch.start()
+        self.addCleanup(patch.stop)
         self.state = keeper.State(web.STATE_FILE)
 
 
@@ -509,7 +523,7 @@ class ImportInFlight(Loose):
             self.assertEqual(len(radarr.posted), 1)
             self.assertTrue((folder / "movie.mkv").exists())
             self.assertEqual(list((self.dl / "Files").iterdir()), [])
-            self.assertIn("still importing", self.state.data["needs_look"]["Movie.2020.1080p"])
+            self.assertIn("still importing", self.state.data["needs_look"]["Movie.2020.1080p"]["text"])
             (folder / "movie.mkv").unlink()  # Radarr moved it into Media
             radarr.status = "completed"
             self.runs(keeper.tidy, 1)
@@ -526,7 +540,7 @@ class ImportInFlight(Loose):
         self.assertEqual(len(radarr.posted), 1)
         self.assertTrue((folder / "movie.mkv").exists())
         self.assertEqual(list((self.dl / "Files").iterdir()), [])
-        self.assertIn("Radarr said no", self.state.data["needs_look"]["Movie.2020.1080p"])
+        self.assertIn("Radarr said no", self.state.data["needs_look"]["Movie.2020.1080p"]["text"])
 
     def test_a_slow_movie_torrent_import_is_asked_for_once_and_never_waited_for(self):
         t, rec = self.torrent("movie")
@@ -568,11 +582,44 @@ class ImportInFlight(Loose):
             self.assertEqual(len(sonarr.posted), 1)
             self.assertNotEqual(rec["status"], "done")
             self.assertNotIn("tries", rec)
-            self.assertIn("still importing", self.state.data["needs_look"]["abc"])
+            self.assertIn("still importing", self.state.data["needs_look"]["abc"]["text"])
             sonarr.status = "completed"
             self.runs(keeper.handle_torrents, 1)
         self.assertEqual(rec["status"], "done")
         self.assertNotIn("abc", self.state.data["needs_look"])
+
+
+    def test_the_page_says_a_loose_import_is_still_running_and_where_to_look(self):
+        folder, classify, radarr = self.loose_movie()
+        with classify, mock.patch.object(keeper, "radarr", side_effect=radarr):
+            self.runs(keeper.tidy, 15)
+        what, why, fix = page_words(self.state, "Movie.2020.1080p")
+        self.assertEqual(what, "Waiting for Radarr to finish importing Movie.2020.1080p")
+        self.assertIn("began importing it over 10 minutes ago", why)
+        self.assertIn("It stays in Downloads until it does", why)
+        self.assertIn("Radarr > System > Tasks", fix)
+
+    def test_the_page_says_a_failed_loose_import_is_still_in_downloads(self):
+        folder, classify, radarr = self.loose_movie()
+        radarr.status = "failed"
+        with classify, mock.patch.object(keeper, "radarr", side_effect=radarr):
+            self.runs(keeper.tidy, 3)
+        what, why, fix = page_words(self.state, "Movie.2020.1080p")
+        self.assertEqual(what, "Could not sort Movie.2020.1080p")
+        self.assertEqual(why, "Radarr could not import it: Radarr import failed: Radarr said no.")
+        self.assertTrue(fix.startswith("It is still in Downloads, since Radarr may have moved part of it already."))
+        self.assertIn("Check what reached Media/Movies, then import the rest in Radarr > Wanted > Manual Import.", fix)
+
+    def test_the_page_says_a_torrent_still_importing_is_not_sorted_yet(self):
+        t, rec = self.torrent("tv")
+        sonarr = FakeArr([{"path": os.path.join(t["content_path"], "video.mkv"), "episodes": [{"id": 11}]}])
+        with mock.patch.dict(keeper.KEYS, {"sonarr": KEY}), mock.patch.object(keeper, "torrents", return_value=[t]), \
+                mock.patch.object(keeper, "sonarr", side_effect=sonarr):
+            self.runs(keeper.handle_torrents, 15)
+        what, why, fix = page_words(self.state, "abc")
+        self.assertEqual(what, "Waiting for Sonarr to finish importing Release.1080p")
+        self.assertIn("The torrent is not called sorted until it does", why)
+        self.assertIn("Sonarr > System > Tasks", fix)
 
 
 class BusyTorrents(Loose):
@@ -626,7 +673,7 @@ class OneBadItem(Loose):
             keeper.handle_torrents(self.state)
             self.assertEqual(unticked, [["good"]])
             self.assertEqual(self.state.data["torrents"]["good"]["status"], "other")
-            self.assertTrue(any("Bad.Release" in v and "IndexError" in v for v in self.state.data["needs_look"].values()))
+            self.assertTrue(any("Bad.Release" in v["text"] and "IndexError" in v["text"] for v in self.state.data["needs_look"].values()))
             with mock.patch.object(keeper, "classify", return_value=other):
                 keeper.handle_torrents(self.state)
         self.assertEqual(self.state.data["torrents"]["bad"]["status"], "other")
@@ -640,7 +687,23 @@ class OneBadItem(Loose):
             keeper.tidy(self.state)
         self.assertEqual((self.dl / "Files" / "notes.txt").read_text(), "mine")
         self.assertTrue((self.dl / "Bad.Movie.2020" / "movie.mkv").exists())
-        self.assertTrue(any("Bad.Movie.2020" in v and "IndexError" in v for v in self.state.data["needs_look"].values()))
+        self.assertTrue(any("Bad.Movie.2020" in v["text"] and "IndexError" in v["text"] for v in self.state.data["needs_look"].values()))
+
+
+    def test_the_page_says_a_failing_item_is_tried_again(self):
+        bad = {"hash": "bad", "name": "Bad.Release", "category": "", "wanted": [1],
+               "files": [{"name": "Bad.Release/video.mkv", "size": 5 * GB}]}
+        self.download("Bad.Movie.2020", ["movie.mkv"])
+        with mock.patch.object(keeper, "torrents", return_value=[bad]), mock.patch.object(keeper, "transmission"), \
+                mock.patch.object(keeper, "classify", side_effect=IndexError("list index out of range")):
+            keeper.handle_torrents(self.state)
+            keeper.tidy(self.state)
+        for key, name in (("torrent error bad", "Bad.Release"), ("loose error Bad.Movie.2020", "Bad.Movie.2020")):
+            with self.subTest(name=name):
+                what, why, fix = page_words(self.state, key)
+                self.assertEqual(what, f"Could not handle {name} this run")
+                self.assertIn("(IndexError: list index out of range)", why)
+                self.assertIn("tried again every minute", fix)
 
 
 class Settings(Downloads):
@@ -754,7 +817,7 @@ class Symlinks(Loose):
         os.symlink(secret, folder / "movie.mkv")
         self.old(folder / "movie.mkv", folder)
         keeper.tidy(self.state)
-        self.assertIn("symlink", self.state.data["needs_look"]["Movie.2020.1080p"])
+        self.assertIn("symlink", self.state.data["needs_look"]["Movie.2020.1080p"]["text"])
         self.assertTrue((self.dl / "Files" / "Movie.2020.1080p" / "movie.mkv").is_symlink())
         self.assertEqual(secret.read_text(), "not yours")
 
@@ -812,6 +875,160 @@ class DryRun(Seeding):
             keeper.tick(self.state, hourly=())
         self.assertEqual(self.state.data["kept"], {})
         self.assertFalse(web.STATE_FILE.exists())
+
+
+class Records(Downloads):
+    """What the keeper keeps for the page: each event with its facts, and what the owner has to sort by hand."""
+
+    def test_an_event_keeps_its_facts_and_one_from_before_still_reports(self):
+        self.state.data["events"] = [[1, "sorted: Old.Movie - imported by Radarr"]]  # 1.0.x
+        self.state.event("seeding time reached, stopped: X", "seed_stopped", name="X", days=7)
+        self.assertEqual(self.state.data["events"][0][1:],
+                         ["seeding time reached, stopped: X", {"kind": "seed_stopped", "name": "X", "days": 7}])
+        keeper.report(self.state)
+        text = keeper.REPORT.read_text()
+        self.assertIn(" Stopped seeding X\n", text)
+        self.assertIn(" Sorted: Old.Movie - imported by Radarr\n", text)
+
+    def test_a_flag_keeps_its_facts_and_when_it_was_first_raised(self):
+        self.state.data["needs_look"]["old"] = 'torrent "Old": has a year but no movie matched'  # 1.0.x
+        self.state.flag("old", 'torrent "Old": has a year but no movie matched', "unmatched", name="Old")
+        self.assertEqual(self.state.data["events"], [])  # the same text again is not news
+        self.state.flag("h", "loose download: symlinks", "symlinks", name="N", source="loose")
+        first = self.state.data["needs_look"]["h"]["ts"]
+        with mock.patch.object(keeper.time, "time", return_value=first + 600):
+            self.state.flag("h", "loose download: symlinks", "symlinks", name="N", source="loose")
+        self.assertEqual(self.state.data["needs_look"]["h"], {"text": "loose download: symlinks", "kind": "symlinks",
+                                                             "ts": first, "name": "N", "source": "loose"})
+        self.assertEqual([e[2] for e in self.state.data["events"]],
+                         [{"kind": "needs_look", "need": "symlinks", "name": "N", "source": "loose"}])
+        self.state.data["needs_look"]["older"] = "torrent \"Older\": import failed"
+        keeper.report(self.state)
+        text = keeper.REPORT.read_text()
+        self.assertIn("- loose download: symlinks\n", text)
+        self.assertIn('- torrent "Older": import failed\n', text)
+
+    def test_the_report_keeps_folder_sizes_and_old_files_for_the_page(self):
+        (self.dl / "Files").mkdir()
+        (self.dl / "Files" / "old.iso").write_text("x" * 10)
+        os.utime(self.dl / "Files" / "old.iso", (1, 1))
+        keeper.report(self.state)
+        self.assertEqual((self.state.data["space"], self.state.data["old_files"]), ({"Files": 10}, 1))
+
+    def test_a_finished_import_names_its_titles(self):
+        rec = {"name": "Pack.2020", "files": {"a.mkv": {"title": "A", "year": 2020}, "a2.mkv": {"title": "A", "year": 2020},
+                                              "b.mkv": {"title": "B", "year": None}}}
+        keeper.finish(self.state, "abc", rec, "imported 2 movie(s)", app="Radarr", by="keeper", count=2)
+        self.assertEqual(self.state.data["events"][0][2], {"kind": "imported", "name": "Pack.2020", "titles": ["A (2020)", "B"],
+                                                           "source": "torrent", "app": "Radarr", "by": "keeper",
+                                                           "count": 2})
+
+
+class SeedingRecords(Seeding):
+    def test_what_stayed_in_torrents_is_counted(self):
+        self.removals(self.torrent({"movie.mkv": 5 * GB, "movie.en.srt": 50_000}, in_library={"movie.mkv"}))
+        self.assertEqual(self.state.data["events"][0][2], {"kind": "seed_done", "name": "Pack", "kept": 1})
+
+
+class LooseRecords(Loose):
+    def test_a_move_into_files_says_why(self):
+        (self.dl / "notes.txt").write_text("mine")
+        os.utime(self.dl / "notes.txt", (1, 1))
+        folder = self.download("Movie.2020.1080p", ["movie.mkv", "notes.txt"])
+        movie = {"tmdbId": 1, "title": "Movie", "year": 2020, "id": 7}
+        with mock.patch.object(keeper, "classify", return_value={"kind": "movie", "why": "",
+                                                                 "files": {"Movie.2020.1080p/movie.mkv": movie}}):
+            self.sorted("radarr", [{"path": str(folder / "movie.mkv")}])
+        moves = {e[2]["name"]: e[2]["why"] for e in self.state.data["events"] if e[2]["kind"] == "to_files"}
+        self.assertEqual(moves, {"notes.txt": "other", "Movie.2020.1080p": "leftover"})
+
+
+class AppChecks(unittest.TestCase):
+    """The page's 'does it run' check, against a real HTTP server that answers with the status in the path."""
+
+    @classmethod
+    def setUpClass(cls):
+        class Answer(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(int(self.path.strip("/")))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def state(self, url: str, headers: dict | None, key: str = "") -> str:
+        with mock.patch.dict(keeper.KEYS, {"radarr": key}, clear=True):
+            return keeper.app_state("radarr", url, headers)["state"]
+
+    def test_an_answer_means_it_runs_unless_it_refuses_the_key(self):
+        self.assertEqual(self.state(self.url + "/200", {}), "ok")
+        self.assertEqual(self.state(self.url + "/404", {}), "ok")
+        self.assertEqual(self.state(self.url + "/401", {}), "no_key")
+        self.assertEqual(self.state(self.url + "/403", {}, key=KEY), "bad_key")
+        self.assertEqual(self.state(self.url + "/401", None), "ok")  # an app the keeper needs no key for
+        self.assertEqual(self.state(self.url + "/503", {}), "down")
+
+    def test_a_closed_port_is_down_and_an_unknown_name_is_not_installed(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.assertEqual(self.state(f"http://127.0.0.1:{port}/", None), "down")
+        unknown = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        with mock.patch.object(keeper.urllib.request, "urlopen", side_effect=unknown):
+            self.assertEqual(self.state("http://radarr_server_1:7878/", {}), "absent")
+        self.assertEqual(self.state("", None), "absent")  # QBIT_URL empty: not installed
+
+    def test_every_app_is_recorded(self):
+        state = keeper.State(Path(tempfile.mkdtemp(prefix="keeper-state-")) / "state.json")
+        checks = {"radarr": (self.url + "/200", {}), "sonarr": (self.url + "/503", {}), "qbittorrent": ("", None)}
+        with mock.patch.object(keeper, "app_checks", return_value=checks):
+            keeper.check_apps(state)
+        self.assertEqual({app: rec["state"] for app, rec in state.data["apps"].items()},
+                         {"radarr": "ok", "sonarr": "down", "qbittorrent": "absent"})
+        with mock.patch.object(keeper, "QBIT", ""):
+            self.assertEqual(set(keeper.app_checks()), {"transmission", "radarr", "sonarr", "prowlarr", "jellyfin",
+                                                        "qbittorrent", "jellyseerr", "pyload"})
+            self.assertEqual(keeper.app_checks()["qbittorrent"][0], "")
+
+
+class SettingsRecords(unittest.TestCase):
+    def fix(self, state, session=None, keys=None, jellyfin=None):
+        with mock.patch.dict(keeper.KEYS, keys or {}, clear=True), mock.patch.object(keeper, "QBIT", ""), \
+                mock.patch.object(keeper, "transmission", return_value=session or {}), \
+                mock.patch.object(keeper, "fix_clients", return_value=[]), \
+                mock.patch.object(keeper, "radarr", return_value=[]), mock.patch.object(keeper, "DRY_RUN", True), \
+                mock.patch.object(keeper, "jellyfin", side_effect=jellyfin):
+            keeper.fix_settings(state)
+
+    def test_a_put_back_setting_is_named(self):
+        state = keeper.State(Path(tempfile.mkdtemp(prefix="keeper-state-")) / "state.json")
+        good = {"download-dir": keeper.TORRENTS_DIR, "incomplete-dir": keeper.INCOMPLETE_DIR,
+                "incomplete-dir-enabled": True, "seedRatioLimited": True, "seedRatioLimit": keeper.RATIO,
+                "port-forwarding-enabled": False, "rename-partial-files": True}
+        self.fix(state, good | {"seedRatioLimit": 5.0})
+        self.assertEqual(state.data["events"][0][2], {"kind": "settings", "app": "Transmission", "keys": ["seedRatioLimit"]})
+        self.assertEqual(web.sentence(state.data["events"][0])[0], "Put back Transmission's seeding ratio")
+
+    def test_a_jellyfin_library_on_all_of_downloads_is_noted_once_each_time(self):
+        state = keeper.State(Path(tempfile.mkdtemp(prefix="keeper-state-")) / "state.json")
+        answers, notes, lasting = [[{"Locations": ["/downloads"]}]] * 2 + [[]] + [[{"Locations": ["/downloads"]}]], [], []
+        for answer in answers:
+            self.fix(state, keys={"jellyfin": KEY}, jellyfin=lambda *a, answer=answer: answer)
+            notes.append(sum(e[2]["kind"] == "jellyfin_library" for e in state.data["events"]))
+            lasting.append(state.data["jellyfin_all_downloads"])
+        self.assertEqual((notes, lasting), ([1, 1, 1, 2], [True, True, False, True]))
+        self.fix(state)  # the key is gone: nothing is known about the libraries any more
+        self.assertNotIn("jellyfin_all_downloads", state.data)
 
 
 if __name__ == "__main__":
