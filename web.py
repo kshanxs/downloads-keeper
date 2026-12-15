@@ -3,6 +3,7 @@
 On Umbrel the app proxy puts this page behind the Umbrel login. Files in DATA_DIR (the app's data folder):
 
   state.json                    written by the keeper loop; read here for the status
+  report.md                     the Keeper report shown here (Downloads gets a copy, never read back)
   api-keys.json                 keys saved on this page (only what Umbrel could not find)
   transmission-remote/htpasswd  the login for Transmission on port 9092 (nginx reads it on every request)
   recyclarr/recyclarr.yml       Recyclarr's config: the default once, then yours to edit
@@ -30,6 +31,7 @@ ENV = os.environ.get
 DATA = Path(ENV("DATA_DIR", "/data"))
 PORT = int(ENV("PORT", "9097"))
 STATE_FILE = DATA / "state.json"
+REPORT_FILE = DATA / "report.md"
 KEYS_FILE = DATA / "api-keys.json"
 HTPASSWD = DATA / "transmission-remote" / "htpasswd"
 RECYCLARR = DATA / "recyclarr"
@@ -41,6 +43,7 @@ OPTIONAL = {"prowlarr", "jellyfin"}  # only for the hourly checks: an indexer pr
 KEY_RE = re.compile(r"^[A-Za-z0-9]{16,128}$")
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 MIN_PASSWORD = 8
+MAX_PASSWORD = 256  # bytes: hashing costs the length squared, and nginx's musl crypt refuses longer keys
 
 
 # ----------------------------------------------------------------------------- files
@@ -118,6 +121,8 @@ def sha256_crypt(password: str, salt: str | None = None) -> str:
     """'$5$salt$hash': SHA-256 crypt (5000 rounds), the format `openssl passwd -5` writes and nginx accepts."""
     salt = (salt if salt is not None else "".join(secrets.choice(CRYPT64) for _ in range(16)))[:16]
     p, s = password.encode(), salt.encode()
+    if len(p) > MAX_PASSWORD:
+        raise ValueError(f"password longer than {MAX_PASSWORD} bytes")
     b = hashlib.sha256(p + s + p).digest()
     a = hashlib.sha256(p + s)
     n = len(p)
@@ -181,8 +186,8 @@ def apply_form(form: dict[str, list[str]], saved: dict[str, str], current_user: 
     if password:
         if not USER_RE.match(user):
             errors.append("The Transmission username can use letters, digits and . _ @ - (up to 64).")
-        elif len(password) < MIN_PASSWORD or "\n" in password:
-            errors.append(f"The Transmission password needs at least {MIN_PASSWORD} characters.")
+        elif len(password) < MIN_PASSWORD or len(password.encode()) > MAX_PASSWORD or "\n" in password:
+            errors.append(f"The Transmission password needs {MIN_PASSWORD} to {MAX_PASSWORD} characters.")
         else:
             login = (user, password)
     elif user and user != current_user:
@@ -328,7 +333,9 @@ def page(state: dict, report: str, keys: dict[str, tuple[str, str]], saved: dict
 Fill in a key only if it is missing or wrong. Saved keys are used from the next run, within a minute.</p>
 {"".join(fields)}
 <h3>Transmission from your phone</h3>
-<p class="muted">Port 9092, RPC path /transmission/rpc. Enter a new password to change the login.</p>
+<p class="muted">Port 9092, RPC path /transmission/rpc. Enter a new password to change the login.
+Port 9092 is plain HTTP: the login and your downloads cross the network unencrypted. Use it over Tailscale,
+which encrypts it, and never forward the port to the internet.</p>
 <label for="remote_user">Username</label>
 <input id="remote_user" name="remote_user" type="text" autocomplete="username" value="{esc(user)}">
 <label for="remote_password">Password</label>
@@ -349,11 +356,9 @@ def version() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    report: Path = Path("/downloads/Keeper report.md")
-
     def render(self, status: int = 200, notice: str = "", errors: list[str] | None = None) -> None:
         try:
-            report = self.report.read_text()
+            report = REPORT_FILE.read_text()
         except OSError:
             report = ""
         saved = saved_keys()
@@ -400,9 +405,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def serve(report: Path, port: int = PORT) -> ThreadingHTTPServer:
+def serve(port: int = PORT) -> ThreadingHTTPServer:
     """Start the page in a background thread."""
-    Handler.report = report
     server = ThreadingHTTPServer(("", port), Handler)
     threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
     return server

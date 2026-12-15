@@ -29,7 +29,7 @@ Downloads/
 │   ├── Movies/            Radarr's library (point a Jellyfin movie library here)
 │   └── TV/                Sonarr's library (point a Jellyfin shows library here)
 ├── Files/                 everything else (finished pyLoad downloads, your own files)
-└── Keeper report.md       hourly: what needs a look, space, old files, recent activity
+└── Keeper report.md       hourly copy of the report: what needs a look, space, old files, recent activity
 ```
 
 ## How a movie flows
@@ -41,7 +41,10 @@ Downloads/
   Radarr imports it as a hardlink into `Media/Movies/Title (Year) [tmdbid-N]/` (no extra space) and
   tells Jellyfin. If Radarr cannot do it alone within 3 minutes (packs, odd names), the keeper imports
   each file explicitly. After seeding, the torrent is removed from Transmission (by Radarr at ratio 2,
-  by the keeper after 7 days, only once the library copy exists); the library copy stays.
+  by the keeper after 7 days, only once the library copy exists); the library copy stays. The keeper
+  deletes the torrent's own files only when `Media/` has a copy of every one of them. If a subtitle, a
+  sample or an episode was not imported, the folder stays in `Torrents/` and the report lists it under
+  "Left in Torrents after seeding".
 - **TV added in Transmission:** recognised through Sonarr's parser and lookup, the show is added to
   Sonarr (monitored, but no episodes monitored and no search), the torrent moves to `Torrents/TV`, and
   Sonarr imports the episodes by hardlink into `Media/TV/Show (Year) [tvdbid-N]/`. The same 3-minute
@@ -54,15 +57,16 @@ Downloads/
   stay where they are.
 
 Anything it cannot match is listed under "Needs a look" in `Keeper report.md` and on the app's page.
-Sort it in Radarr → Wanted → Manual Import. The keeper never deletes files, apart from empty folders
-apps recreate and small leftovers (nfo, screenshots) next to an imported pyLoad movie.
+Sort it in Radarr → Wanted → Manual Import. The keeper never deletes your files. It removes only empty
+folders, and anything left next to an imported pyLoad download (an nfo, your notes, photos) moves into
+`Files/`.
 
 Every hour it also puts drifted settings back: qBittorrent and Transmission folders, Transmission's
-seeding ratio, Radarr's and Sonarr's root folders, and Radarr and Sonarr downloading through
-Transmission (qBittorrent disabled there). Umbrel's media-app set-up can reset these when an app is
-reinstalled. With Prowlarr it notes once each time an indexer proxy such as FlareSolverr appears
-(Umbrel's Prowlarr app ships one, and an update brings it back), and with a Jellyfin key it warns when a
-Jellyfin library points at all of Downloads.
+seeding ratio, Radarr's and Sonarr's root folders (creating `Media/Movies` and `Media/TV` when they are
+missing), and Radarr and Sonarr downloading through Transmission (qBittorrent disabled there). Umbrel's
+media-app set-up can reset these when an app is reinstalled. With Prowlarr it notes once each time an
+indexer proxy such as FlareSolverr appears (Umbrel's Prowlarr app ships one, and an update brings it
+back), and with a Jellyfin key it warns when a Jellyfin library points at all of Downloads.
 
 ## The app's page
 
@@ -83,14 +87,23 @@ over a found one.
 
 Umbrel's own Transmission page needs an Umbrel login, which phone apps cannot do. Downloads Keeper
 opens Transmission on port **9092** with its own username and password, set on the app's page. Until
-you set one, port 9092 refuses everyone. Use it over Tailscale or your home network:
+you set one, port 9092 refuses everyone.
+
+Port 9092 is plain HTTP. The password (HTTP basic auth) and everything Transmission sends cross the
+network unencrypted, and the port is open on every network the Umbrel is on, your home network included.
+Use it over Tailscale, which encrypts the connection. On your home network, anyone who can watch the
+traffic can read the password. Never forward port 9092 to the internet. The app cannot limit the port
+to Tailscale alone: Docker would have to bind it to the Tailscale address, and the app would then fail
+to start whenever Tailscale comes up after it.
+
+In the phone app:
 
 | Setting | Value |
 |---|---|
 | Address | your Umbrel's Tailscale name or IP |
 | Port | `9092` |
 | RPC path | `/transmission/rpc` |
-| HTTPS | off (Tailscale already encrypts) |
+| HTTPS | off (Tailscale encrypts the connection) |
 | Web UI in a browser | `http://<umbrel>:9092/transmission/web/` |
 
 ## Recyclarr
@@ -110,7 +123,8 @@ Everything lives in the app's data folder (`~/umbrel/app-data/kshan-downloads-ke
 
 | File | What |
 |---|---|
-| `state.json` | what the keeper has seen and done |
+| `state.json` | what the keeper has seen and done (a damaged one is set aside as `state.json.bad-<time>`) |
+| `report.md` | the Keeper report the page shows (`Keeper report.md` in Downloads is a copy) |
 | `api-keys.json` | keys saved on the page |
 | `transmission-remote/htpasswd` | the phone login for port 9092 (SHA-256 crypt) |
 | `recyclarr/` | Recyclarr's config, secrets and cache |

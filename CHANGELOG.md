@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.1
+
+- **Files the library lacks stay.** After seeding, a torrent's data is deleted only when Media has a
+  copy of every file. Otherwise its folder stays in Torrents and the report lists it.
+- **Leftovers move to Files.** After a pyLoad import, only empty folders are removed.
+- **Safer report.** The page shows the app's own copy, and a symlink in Downloads is never followed.
+- **Media/Movies and Media/TV are created** before Radarr and Sonarr use them.
+- **Passwords are capped** at 256 bytes.
+- **A damaged state.json is set aside** instead of stopping the app.
+- **Port 9092 is plain HTTP:** use it over Tailscale.
+
 ## 1.0.0
 
 - **An Umbrel app.** Downloads Keeper installs from the kshanx's App community store and ships as one

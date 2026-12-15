@@ -14,12 +14,13 @@ Every tick (default 60 s):
      do it on its own within a few minutes (packs, odd names), the keeper asks Radarr to import each
      file explicitly. Radarr then tells Jellyfin. TV works the same way with Sonarr and Torrents/TV.
      Seeding stops at ratio SEED_RATIO (Transmission) or after SEED_MINUTES (keeper); a torrent
-     whose videos are already in the library is then removed from Transmission.
+     whose videos are already in the library is then removed from Transmission. Its data is deleted
+     only when every file has a copy in Media; otherwise it stays in Torrents/ and the report lists it.
   2. Loose items at the top of Downloads (pyLoad always saves there: its image forces
      --storagedir /downloads): once quiet for 30 min, movies are imported (moved) into Radarr the
-     same way, everything else moves into Files/. Empty folders apps recreate are removed.
-  3. Hourly: puts drifted app settings back (qBittorrent paths, Radarr root and clients) and writes
-     "Keeper report.md" in Downloads. Nothing is ever deleted except empty folders.
+     same way, everything else (and whatever an import leaves) moves into Files/. Empty folders are removed.
+  3. Hourly: puts drifted app settings back (qBittorrent paths, Radarr root and clients) and writes the
+     report (the app's own copy, and "Keeper report.md" in Downloads). Only empty folders are deleted.
 
 API keys are looked up again on every tick (web.api_keys), so a key saved on the page works at once.
 """
@@ -27,6 +28,7 @@ API keys are looked up again on every tick (web.api_keys), so a key saved on the
 from __future__ import annotations
 
 import difflib
+import filecmp
 import json
 import os
 import re
@@ -276,13 +278,19 @@ def pick_match(parsed_title: str, year: int | None, results: list[dict]) -> dict
 class State:
     def __init__(self, path: Path):
         self.path = path
-        empty = {"torrents": {}, "pyload": {}, "events": [], "needs_look": {}, "fixes": [], "problems": {}}
+        empty = {"torrents": {}, "pyload": {}, "events": [], "needs_look": {}, "fixes": [], "problems": {}, "kept": {}}
         self.data = dict(empty)
         if path.exists():
             try:
-                self.data.update(json.loads(path.read_text()))
+                loaded = json.loads(path.read_text())
             except ValueError:
-                log("state file unreadable, starting fresh")
+                loaded = None
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
+            else:
+                bad = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
+                path.replace(bad)
+                self.event(f"{path.name} was unreadable or not a JSON object: started fresh, the old file is {bad.name}")
         for k, v in empty.items():  # a field of the wrong type (another version wrote it) starts fresh
             if not isinstance(self.data.get(k), type(v)):
                 self.data[k] = v
@@ -642,10 +650,45 @@ def library_has(t: dict) -> bool:
         return False
 
 
+def library_index() -> tuple[set, dict]:
+    """Every file in Media/Movies and Media/TV: their inodes, and a path for each (name, size)."""
+    inodes, by_name = set(), {}
+    for root in (MOVIE_ROOT, TV_ROOT):
+        for folder, _, names in os.walk(root):
+            for name in names:
+                path = os.path.join(folder, name)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                inodes.add((st.st_dev, st.st_ino))
+                by_name.setdefault((name, st.st_size), path)
+    return inodes, by_name
+
+
+def without_library_copy(t: dict, library: tuple[set, dict]) -> list[str]:
+    """The torrent's files on disk that Media has no copy of: neither the same file (a hardlink) nor one with
+    the same name, size and bytes. Deleting the torrent's data would lose these."""
+    inodes, by_name = library
+    out = []
+    for f in t["files"]:
+        path = os.path.join(t["save_path"], f["name"])
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue  # never downloaded (unticked): nothing to lose
+        twin = by_name.get((os.path.basename(path), st.st_size))
+        if (st.st_dev, st.st_ino) not in inodes and not (twin and filecmp.cmp(path, twin, shallow=False)):
+            out.append(f["name"])
+    return out
+
+
 def enforce_seed_time(state: State) -> None:
     """Movie/TV torrents: stop seeding after SEED_MINUTES; once stopped and already in the library,
-    remove them from Transmission (the library copy is a hardlink, so it stays)."""
+    remove them from Transmission. The data goes too only when Media has a copy of every file (most are
+    hardlinks, so they stay); otherwise it stays in Torrents/ and the report lists it."""
     now = time.time()
+    library = None
     for t in torrents():
         if not t["category"] or t["progress"] < 1 or t["busy"]:
             continue
@@ -657,8 +700,16 @@ def enforce_seed_time(state: State) -> None:
             continue
         if not (time_up or t["ratio"] >= RATIO):
             continue  # paused by hand, not finished seeding: leave it
-        if library_has(t) and state.data["torrents"].get(t["hash"], {}).get("status") in ("done", "radarr", None):
-            transmission("torrent-remove", write=True, ids=[t["hash"]], **{"delete-local-data": True})
+        if not library_has(t) or state.data["torrents"].get(t["hash"], {}).get("status") not in ("done", "radarr", None):
+            continue
+        library = library or library_index()
+        lost = without_library_copy(t, library)
+        transmission("torrent-remove", write=True, ids=[t["hash"]], **{"delete-local-data": not lost})
+        if lost:
+            state.data["kept"][t["hash"]] = {"name": t["name"], "path": t["content_path"], "files": lost, "ts": now}
+            state.event(f"finished seeding, removed from Transmission; its files stay in Torrents/ "
+                        f"({len(lost)} not in Media): {t['name']}")
+        else:
             state.event(f"finished seeding, removed from Transmission (library copy kept): {t['name']}")
 
 
@@ -671,11 +722,19 @@ def finish(state: State, h: str, rec: dict, how: str) -> None:
 
 # ----------------------------------------------------------------------------- loose items (pyLoad output) and tidy
 
-JUNK_EXT = {".nfo", ".txt", ".jpg", ".jpeg", ".png", ".url", ".sfv", ".md5", ".exe", ".lnk", ".website"}
-
-
 def is_empty_tree(p: Path) -> bool:
     return p.is_dir() and all(is_empty_tree(c) for c in p.iterdir())
+
+
+def remove_empty_dirs(p: Path) -> None:
+    """Remove the empty folders in `p`, deepest first, then `p` itself if that leaves it empty. Never a file."""
+    if DRY_RUN or p.is_symlink():
+        return
+    for folder, _, _ in os.walk(p, topdown=False):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass  # not empty
 
 
 def tree_files(p: Path) -> list[Path]:
@@ -707,8 +766,7 @@ def import_loose_movie(state: State, p: Path) -> bool:
             state.flag(str(p.name), f"loose download \"{p.name}\": TV import failed: {'; '.join(problems[:3])} (moved to Files/)")
             return False
         state.event(f"sorted: {p.name} -> {c['series']['title']} ({n} episode file(s))")
-        if p.is_dir() and all(f.suffix.lower() in JUNK_EXT and f.stat().st_size < 5 * 1024 * 1024 for f in tree_files(p)) and not DRY_RUN:
-            shutil.rmtree(p)
+        remove_empty_dirs(p)  # anything Sonarr left moves into Files/
         return True
     if c["kind"] == "other":
         return False
@@ -728,10 +786,7 @@ def import_loose_movie(state: State, p: Path) -> bool:
     state.event(f"sorted: {p.name} -> {titles}")
     if c["kind"] == "look":
         state.flag(str(p.name), f"loose download \"{p.name}\": {c['why']} (rest moved to Files/)")
-    if p.is_dir():  # only junk left (nfo, screenshots): remove it; anything else stays and goes to Files/
-        rest = tree_files(p)
-        if all(f.suffix.lower() in JUNK_EXT and f.stat().st_size < 5 * 1024 * 1024 for f in rest) and not DRY_RUN:
-            shutil.rmtree(p)
+    remove_empty_dirs(p)  # anything Radarr left (nfo, notes, photos) moves into Files/
     return True
 
 
@@ -748,8 +803,7 @@ def tidy(state: State) -> None:
         if p.name in LAYOUT or p.name.startswith("."):
             continue
         if p.name.lower() in APP_LITTER and is_empty_tree(p):
-            if not DRY_RUN:
-                shutil.rmtree(p)
+            remove_empty_dirs(p)
             log(f"removed empty app folder {p.name}/")
             continue
         if os.path.normpath("/downloads/" + p.name) in busy or not quiet(p, now):
@@ -761,10 +815,11 @@ def tidy(state: State) -> None:
             continue
         if not p.exists():
             continue
+        stem, suffix = (p.stem, p.suffix) if p.is_file() else (p.name, "")
         dest = files_dir / p.name
         i = 2
         while dest.exists():
-            dest = files_dir / f"{p.stem} ({i}){p.suffix}"
+            dest = files_dir / f"{stem} ({i}){suffix}"
             i += 1
         if not DRY_RUN:
             shutil.move(str(p), str(dest))
@@ -793,6 +848,9 @@ def fix_settings(state: State) -> None:
         transmission("session-set", write=True, **bad)
         fixes.append(f"Transmission settings put back: {', '.join(bad)}")
     fixes += fix_clients("Radarr", radarr, "movieDirectory", "movieCategory", MOVIES_DL_DIR)
+    if not DRY_RUN:  # Radarr and Sonarr refuse a root folder that does not exist; made as this app's user
+        for root in (MOVIE_ROOT, TV_ROOT):
+            os.makedirs(root, exist_ok=True)
     if KEYS.get("sonarr"):
         fixes += fix_clients("Sonarr", sonarr, "tvDirectory", "tvCategory", TV_DL_DIR)
         if not any(os.path.normpath(r["path"]) == TV_ROOT for r in sonarr("GET", "/rootfolder") or []) and not DRY_RUN:
@@ -882,6 +940,16 @@ def report(state: State) -> None:
     looks = state.data["needs_look"]
     lines += [f"- {v}" for v in looks.values()] or ["Nothing. Everything was sorted."]
     lines += ["", "In Radarr, use Wanted → Manual Import (or Activity → Queue) to sort these by hand.", ""]
+    kept = state.data["kept"] = {h: k for h, k in state.data["kept"].items() if os.path.lexists(k["path"])}
+    if kept:
+        lines += ["## Left in Torrents after seeding", "",
+                  "These left Transmission, but Media has no copy of some of their files, so nothing was deleted. "
+                  "Keep what you need and delete the rest.", ""]
+        for k in kept.values():
+            names = [os.path.basename(f) for f in k["files"]]
+            more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+            lines.append(f"- {os.path.relpath(k['path'], DOWNLOADS)}: {', '.join(names[:10])}{more}")
+        lines.append("")
     lines += ["## Space", "", "| Folder | Size |", "|---|---|"]
     for name in ("Media", "Torrents", "Files"):
         p = DOWNLOADS / name
@@ -903,8 +971,9 @@ def report(state: State) -> None:
     lines += ["", "## Recent activity", ""]
     lines += [f"- {time.strftime('%m-%d %H:%M', time.localtime(ts))} {t}" for ts, t in state.data["events"][:30]] or ["None yet."]
     text = "\n".join(lines) + "\n"
-    if not DRY_RUN and (not REPORT.exists() or REPORT.read_text() != text):
-        REPORT.write_text(text)
+    if not DRY_RUN:
+        web.atomic_write(web.REPORT_FILE, text, 0o644)  # the page shows only this copy
+        web.atomic_write(REPORT, text, 0o644)  # a rename replaces whatever is at the path; a symlink is not followed
 
 
 # ----------------------------------------------------------------------------- main loop
@@ -938,7 +1007,7 @@ def tick(state: State, hourly: bool) -> None:
 def main() -> None:
     web.setup()
     state = State(web.STATE_FILE)
-    web.serve(REPORT)
+    web.serve()
     log(f"downloads keeper started (every {INTERVAL}s{', DRY RUN' if DRY_RUN else ''}), page on port {web.PORT}")
     last_hour = 0.0
     once = "--once" in sys.argv
