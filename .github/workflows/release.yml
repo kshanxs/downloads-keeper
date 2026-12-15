@@ -1,0 +1,126 @@
+name: Test and release
+
+# Every push and pull request: run the tests. When VERSION names a version that has no git tag yet,
+# build the image for amd64 and arm64, push it to ghcr.io (and Docker Hub when the repository has the
+# DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets), tag the release, and ask the Umbrel app store
+# (kshanxs/kshanxs-umbrel-store) to pick it up now (secret STORE_TOKEN; without it the store's own
+# hourly check finds it later).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/kshanxs/downloads-keeper
+  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Test
+        run: python -m unittest -v
+
+      - name: Is a release needed?
+        id: check
+        run: |
+          v=$(cat VERSION)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then echo "needed=false"; else echo "needed=true"; fi >> "$GITHUB_OUTPUT"
+          # Release notes: this version's section of CHANGELOG.md, as one line.
+          python3 - "$v" > "$RUNNER_TEMP/notes.txt" <<'PY'
+          import re, sys
+          text = open("CHANGELOG.md").read()
+          m = re.search(rf"^## {re.escape(sys.argv[1])}\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+          body = " ".join(l.strip("- ").strip() for l in (m.group(1) if m else "").splitlines() if l.strip())
+          print(body[:600] or "Maintenance release.")
+          PY
+          tags="$IMAGE:$v,$IMAGE:latest"
+          if [ -n "$DOCKERHUB_USERNAME" ]; then
+            tags="$tags,docker.io/$DOCKERHUB_USERNAME/downloads-keeper:$v,docker.io/$DOCKERHUB_USERNAME/downloads-keeper:latest"
+          else
+            echo "::notice::No Docker Hub secrets: publishing to ghcr.io only."
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+        if: steps.check.outputs.needed == 'true' && github.event_name != 'pull_request'
+      - uses: docker/setup-buildx-action@v3
+        if: steps.check.outputs.needed == 'true' && github.event_name != 'pull_request'
+      - uses: docker/login-action@v3
+        if: steps.check.outputs.needed == 'true' && github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Docker Hub: secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Read & Write access token).
+      - uses: docker/login-action@v3
+        if: steps.check.outputs.needed == 'true' && github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != ''
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        id: build
+        if: steps.check.outputs.needed == 'true' && github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.check.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/kshanxs/downloads-keeper
+            org.opencontainers.image.description=Downloads Keeper: keeps an Umbrel Downloads folder sorted for Radarr, Sonarr and Jellyfin
+            org.opencontainers.image.licenses=MIT
+
+      - name: Tag the release
+        if: steps.build.outputs.digest != ''
+        run: |
+          git tag "v${{ steps.check.outputs.version }}"
+          # GitHub sometimes answers a push with a 500: try again before giving up.
+          for i in 1 2 3 4 5; do
+            git push origin "v${{ steps.check.outputs.version }}" && exit 0
+            sleep $((i * 15))
+          done
+          exit 1
+
+      - name: GitHub release
+        if: steps.build.outputs.digest != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            cat "$RUNNER_TEMP/notes.txt"
+            echo
+            echo "Image: \`${IMAGE}:${{ steps.check.outputs.version }}@${{ steps.build.outputs.digest }}\`"
+          } > "$RUNNER_TEMP/release.md"
+          gh release create "v${{ steps.check.outputs.version }}" --title "Downloads Keeper ${{ steps.check.outputs.version }}" --notes-file "$RUNNER_TEMP/release.md"
+
+      # STORE_TOKEN: a fine-grained token with "Actions: Read and write" on kshanxs/kshanxs-umbrel-store.
+      - name: Update the Umbrel store now
+        if: steps.build.outputs.digest != ''
+        env:
+          GH_TOKEN: ${{ secrets.STORE_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "No STORE_TOKEN: the store's scheduled check will pick this up."; exit 0; fi
+          gh workflow run update-apps.yml -R kshanxs/kshanxs-umbrel-store || echo "Could not start the store update."

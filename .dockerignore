@@ -1,0 +1,6 @@
+# The image needs only these four files.
+*
+!keeper.py
+!web.py
+!recyclarr.yml
+!VERSION

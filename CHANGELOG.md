@@ -1,0 +1,15 @@
+# Changelog
+
+## 1.0.0
+
+- **An Umbrel app.** Downloads Keeper installs from the kshanx's App community store and ships as one
+  image; nothing runs from a source folder any more. Recyclarr and the Transmission phone login come with it.
+- **Its own page.** Open the app to see the last run, any problems, where each API key came from and
+  the latest Keeper report, and to change settings.
+- **No keys to copy.** Radarr, Sonarr and Prowlarr API keys are read from those apps' own settings when
+  the app starts. Only Jellyfin's key (optional) is entered on the page, along with any key that could
+  not be found.
+- **Transmission from your phone.** Set the login for port 9092 on the page; it is stored as an htpasswd
+  file (SHA-256 crypt) in the app's data folder.
+- **qBittorrent is optional.** Without it installed, the keeper skips its checks instead of failing.
+- **Quieter Prowlarr check.** An indexer proxy (FlareSolverr) is noted once when it appears, not every hour.

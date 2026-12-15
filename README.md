@@ -1,0 +1,139 @@
+# Downloads Keeper
+
+An [Umbrel](https://umbrel.com) app that keeps the **Downloads** folder sorted and hands every movie to
+Radarr and every TV show to Sonarr, which file them for Jellyfin. It also runs
+[Recyclarr](https://recyclarr.dev) for TRaSH Guides quality profiles, and gives phone apps their own
+login to Transmission.
+
+Install it from the **kshanx's App** community store:
+`https://github.com/kshanxs/kshanxs-umbrel-store` (App Store → ⋯ → Community App Stores).
+
+It needs Transmission, Radarr and Sonarr from the Umbrel App Store. It also works with qBittorrent,
+Prowlarr, Jellyfin and pyLoad when they are installed.
+
+## Two torrent clients, two jobs
+
+Transmission is for movies and TV: Radarr and Sonarr use it, and the keeper sorts what you add there by
+hand. qBittorrent, if you have it, is for everything else (programs, games, music) and the keeper never
+touches its torrents, so installers download normally there.
+
+## Layout
+
+```
+Downloads/
+├── Torrents/              torrent clients save here; anything not a movie or show stays here
+│   ├── _incomplete/       unfinished torrents
+│   ├── Movies/            Transmission movie torrents while they seed (Radarr's folder)
+│   └── TV/                Transmission TV torrents while they seed (Sonarr's folder)
+├── Media/
+│   ├── Movies/            Radarr's library (point a Jellyfin movie library here)
+│   └── TV/                Sonarr's library (point a Jellyfin shows library here)
+├── Files/                 everything else (finished pyLoad downloads, your own files)
+└── Keeper report.md       hourly: what needs a look, space, old files, recent activity
+```
+
+## How a movie flows
+
+- **Added in Transmission:** as soon as the file list is known, the keeper unticks executables
+  (`.exe`, `.msi`, `.bat`, `.scr`, ...: common malware in fake movie torrents) and checks the names
+  against TMDB through Radarr. A movie (or a pack of movies) moves to `Torrents/Movies`, gets seeding
+  limits (ratio 2 or 7 days, then stop) and is added to Radarr without a search. When it finishes,
+  Radarr imports it as a hardlink into `Media/Movies/Title (Year) [tmdbid-N]/` (no extra space) and
+  tells Jellyfin. If Radarr cannot do it alone within 3 minutes (packs, odd names), the keeper imports
+  each file explicitly. After seeding, the torrent is removed from Transmission (by Radarr at ratio 2,
+  by the keeper after 7 days, only once the library copy exists); the library copy stays.
+- **TV added in Transmission:** recognised through Sonarr's parser and lookup, the show is added to
+  Sonarr (monitored, but no episodes monitored and no search), the torrent moves to `Torrents/TV`, and
+  Sonarr imports the episodes by hardlink into `Media/TV/Show (Year) [tvdbid-N]/`. The same 3-minute
+  fallback applies.
+- **Requested in Radarr, Sonarr or Jellyseerr:** they search, download through Transmission, import and
+  tell Jellyfin. The keeper leaves these alone.
+- **pyLoad:** it saves to the top of Downloads. Once a loose item there has not changed for 30 minutes,
+  a movie or show is moved into the library through Radarr or Sonarr and anything else moves into `Files/`.
+- **Added in qBittorrent:** never touched. Other torrents in Transmission (music, software, unknown)
+  stay where they are.
+
+Anything it cannot match is listed under "Needs a look" in `Keeper report.md` and on the app's page.
+Sort it in Radarr → Wanted → Manual Import. The keeper never deletes files, apart from empty folders
+apps recreate and small leftovers (nfo, screenshots) next to an imported pyLoad movie.
+
+Every hour it also puts drifted settings back: qBittorrent and Transmission folders, Transmission's
+seeding ratio, Radarr's and Sonarr's root folders, and Radarr and Sonarr downloading through
+Transmission (qBittorrent disabled there). Umbrel's media-app set-up can reset these when an app is
+reinstalled. With Prowlarr it notes once each time an indexer proxy such as FlareSolverr appears
+(Umbrel's Prowlarr app ships one, and an update brings it back), and with a Jellyfin key it warns when a
+Jellyfin library points at all of Downloads.
+
+## The app's page
+
+Open Downloads Keeper on Umbrel to see:
+
+- when it last ran and any problems in that run,
+- where each API key came from, or that it is missing,
+- the latest Keeper report,
+- settings: API keys and the Transmission login for phone apps.
+
+**API keys.** Radarr, Sonarr and Prowlarr keys are read from those apps' own settings
+(`config.xml`) when Downloads Keeper starts, so there is nothing to copy. Restart Downloads Keeper after
+reinstalling one of them. Prowlarr and Jellyfin are optional. Jellyfin's key (Jellyfin → Dashboard →
+API Keys) is entered on the page, like any key that could not be found. A key saved on the page wins
+over a found one.
+
+## Transmission from your phone
+
+Umbrel's own Transmission page needs an Umbrel login, which phone apps cannot do. Downloads Keeper
+opens Transmission on port **9092** with its own username and password, set on the app's page. Until
+you set one, port 9092 refuses everyone. Use it over Tailscale or your home network:
+
+| Setting | Value |
+|---|---|
+| Address | your Umbrel's Tailscale name or IP |
+| Port | `9092` |
+| RPC path | `/transmission/rpc` |
+| HTTPS | off (Tailscale already encrypts) |
+| Web UI in a browser | `http://<umbrel>:9092/transmission/web/` |
+
+## Recyclarr
+
+Recyclarr syncs TRaSH Guides every day at 04:30 (Umbrel's time zone). Radarr gets the "HD Bluray + WEB"
+(default) and "UHD Bluray + WEB" profiles, and Sonarr gets "WEB-1080p" (default) and "WEB-2160p", each
+with their custom formats, quality sizes and the Jellyfin naming formats. The keeper adds new movies and
+shows with the 4K profile when the release is 2160p, 4K or UHD, otherwise the 1080p one.
+
+The config is `recyclarr/recyclarr.yml` in the app's data folder: the default from this repository is
+written once, then it is yours to edit. The API keys come from `recyclarr/secrets.yml` next to it, which
+the keeper keeps current.
+
+## Files
+
+Everything lives in the app's data folder (`~/umbrel/app-data/kshan-downloads-keeper/data/` on Umbrel):
+
+| File | What |
+|---|---|
+| `state.json` | what the keeper has seen and done |
+| `api-keys.json` | keys saved on the page |
+| `transmission-remote/htpasswd` | the phone login for port 9092 (SHA-256 crypt) |
+| `recyclarr/` | Recyclarr's config, secrets and cache |
+
+## Settings for advanced use
+
+Environment variables at the top of `keeper.py` change the interval, seeding limits, quality profile
+names and service addresses. `DRY_RUN=1` logs what it would do without changing anything. On Umbrel they
+go in the app's `docker-compose.yml`.
+
+## Development
+
+Standard library Python 3.13, no packages.
+
+```sh
+python3 -m unittest -v
+```
+
+`keeper.py` is the sorting loop, `web.py` the page and settings. Releases: bump `VERSION`, add a
+`## x.y.z` section to `CHANGELOG.md` and push to `main`. The workflow tests, builds the image for amd64
+and arm64, pushes it to `ghcr.io/kshanxs/downloads-keeper`, tags the release, and the store's hourly
+check moves the app to the new image (pinned by digest).
+
+## License
+
+[MIT](LICENSE), © 2026 kshanxs.
