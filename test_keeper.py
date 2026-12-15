@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -173,7 +174,7 @@ class Downloads(unittest.TestCase):
         self.state = keeper.State(web.STATE_FILE)
 
 
-class SeedingDone(Downloads):
+class Seeding(Downloads):
     """A torrent that finished seeding leaves Transmission; its data goes only if Media has every file."""
 
     def torrent(self, files: dict[str, int], in_library: set[str]) -> dict:
@@ -197,6 +198,8 @@ class SeedingDone(Downloads):
             keeper.enforce_seed_time(self.state)
         return calls
 
+
+class SeedingDone(Seeding):
     def test_an_unimported_subtitle_keeps_the_data(self):
         t = self.torrent({"movie.mkv": 5 * GB, "movie.en.srt": 50_000}, in_library={"movie.mkv"})
         self.assertEqual(self.removals(t), [("torrent-remove", {"ids": ["abc"], "delete-local-data": False})])
@@ -226,8 +229,8 @@ class SeedingDone(Downloads):
         self.assertEqual(self.removals(t), [])
 
 
-class LooseLeftovers(Downloads):
-    """After a pyLoad download is imported, what Radarr or Sonarr left behind moves to Files/, never deleted."""
+class Loose(Downloads):
+    """Loose downloads at the top of Downloads, as pyLoad leaves them."""
 
     def setUp(self):
         super().setUp()
@@ -255,6 +258,10 @@ class LooseLeftovers(Downloads):
             video.unlink()
             return 1, []
         return run
+
+
+class LooseLeftovers(Loose):
+    """After a pyLoad download is imported, what Radarr or Sonarr left behind moves to Files/, never deleted."""
 
     def test_a_personal_note_next_to_a_movie_moves_to_files(self):
         folder = self.download("Movie.2020.1080p", ["movie.mkv", "notes.txt", "Subs/"])
@@ -288,6 +295,14 @@ class LooseLeftovers(Downloads):
         self.assertEqual(list((self.dl / "Files").iterdir()), [])
 
 
+class Stop(Exception):
+    """Ends keeper.main()'s loop in a test."""
+
+
+def found_keys(*apps: str):
+    return mock.patch.object(web, "api_keys", return_value={app: (KEY, "found") for app in apps})
+
+
 class LibraryRoots(Downloads):
     def test_roots_exist_before_radarr_and_sonarr_are_given_them(self):
         exists_when_added = {}
@@ -300,15 +315,227 @@ class LibraryRoots(Downloads):
                 return []
             return call
 
-        with mock.patch.dict(keeper.KEYS, {"sonarr": KEY}, clear=True), mock.patch.object(keeper, "QBIT", ""), \
+        with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr", "sonarr"), \
+                mock.patch.object(keeper, "QBIT", ""), \
                 mock.patch.object(keeper, "radarr", side_effect=arr("radarr")), \
                 mock.patch.object(keeper, "sonarr", side_effect=arr("sonarr")), \
-                mock.patch.object(keeper, "transmission", return_value={}), \
-                mock.patch.object(keeper, "fix_clients", return_value=[]):
-            keeper.fix_settings(self.state)
+                mock.patch.object(keeper, "transmission", return_value={}):
+            keeper.tick(self.state, hourly=True)
         self.assertEqual(exists_when_added, {"radarr": True, "sonarr": True})
         for root in (keeper.MOVIE_ROOT, keeper.TV_ROOT):
             self.assertEqual(os.stat(root).st_uid, os.getuid())
+
+    def test_roots_exist_after_the_first_tick_while_the_apps_still_start(self):
+        down = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr", "sonarr"), \
+                mock.patch.object(keeper, "QBIT", ""), mock.patch.object(keeper, "transmission", side_effect=down), \
+                mock.patch.object(keeper, "radarr", side_effect=down), mock.patch.object(keeper, "sonarr", side_effect=down):
+            keeper.tick(self.state, hourly=True)
+        self.assertTrue(os.path.isdir(keeper.MOVIE_ROOT))
+        self.assertTrue(os.path.isdir(keeper.TV_ROOT))
+
+    def test_the_settings_check_runs_again_next_tick_until_it_works(self):
+        """Transmission does not answer the first tick: the settings check (which gives Radarr its root folder)
+        runs again on the next tick, not an hour later, and once it worked it waits for the hour."""
+        tick, roots_added = [0], []
+
+        def sleep(_):
+            tick[0] += 1
+            if tick[0] == 3:
+                raise Stop
+
+        def transmission(method, write=False, **arguments):
+            if tick[0] == 0:
+                raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+            return {}
+
+        def radarr(method, path, body=None, **params):
+            if (method, path) == ("POST", "/rootfolder"):
+                roots_added.append(tick[0])
+            return []
+
+        with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr"), mock.patch.object(keeper, "QBIT", ""), \
+                mock.patch.object(web, "setup"), mock.patch.object(web, "serve"), \
+                mock.patch.object(keeper.sys, "argv", ["keeper.py"]), \
+                mock.patch.object(keeper.time, "sleep", side_effect=sleep), \
+                mock.patch.object(keeper, "transmission", side_effect=transmission), \
+                mock.patch.object(keeper, "radarr", side_effect=radarr):
+            with self.assertRaises(Stop):
+                keeper.main()
+        self.assertEqual(roots_added, [1])
+
+
+def fake_arr(items: list[dict], handed: list | None = None, status: str = "started"):
+    """Radarr or Sonarr offering `items` for a manual import; its ManualImport command stays at `status`."""
+    def call(method, path, body=None, **params):
+        if path == "/manualimport":
+            return items
+        if (method, path) == ("POST", "/command"):
+            if handed is not None:
+                handed.extend(f["path"] for f in body["files"])
+            return {"id": 5}
+        if path == "/command/5":
+            return {"status": status}
+        if path == "/history":
+            return {"records": []}
+        return {}
+    return call
+
+
+class SlowImport(Loose):
+    """Radarr or Sonarr took longer than the keeper waits: nothing is moved while the import may still run."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(keeper.time, "sleep")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_loose_movie_stays_in_downloads_while_radarr_imports(self):
+        folder = self.download("Movie.2020.1080p", ["movie.mkv", "notes.txt"])
+        movie = {"tmdbId": 1, "title": "Movie", "year": 2020, "id": 7}
+        with mock.patch.object(keeper, "classify", return_value={"kind": "movie", "why": "",
+                                                                 "files": {"Movie.2020.1080p/movie.mkv": movie}}), \
+                mock.patch.object(keeper, "radarr", side_effect=fake_arr([{"path": str(folder / "movie.mkv")}])):
+            keeper.tidy(self.state)
+        self.assertTrue((folder / "movie.mkv").exists())
+        self.assertEqual(list((self.dl / "Files").iterdir()), [])
+
+    def test_a_loose_show_stays_in_downloads_while_sonarr_imports(self):
+        folder = self.download("Show.S01.1080p", ["Show.S01E01.mkv", "notes.txt"])
+        show = {"tvdbId": 1, "title": "Show", "year": 2020, "id": 3}
+        items = [{"path": str(folder / "Show.S01E01.mkv"), "episodes": [{"id": 11}]}]
+        with mock.patch.object(keeper, "classify", return_value={"kind": "tv", "why": "", "files": {}, "series": show}), \
+                mock.patch.object(keeper, "sonarr", side_effect=fake_arr(items)):
+            keeper.tidy(self.state)
+        self.assertTrue((folder / "Show.S01E01.mkv").exists())
+        self.assertEqual(list((self.dl / "Files").iterdir()), [])
+
+    def test_a_torrent_is_not_called_sorted_while_sonarr_imports(self):
+        folder = self.dl / "Torrents" / "TV" / "Show.S01.1080p"
+        folder.mkdir(parents=True)
+        (folder / "Show.S01E01.mkv").write_text("x")
+        rec = self.state.data["torrents"]["abc"] = {"name": "Show.S01.1080p", "status": "tv", "seriesId": 3,
+                                                    "completed": 1}
+        t = {"hash": "abc", "name": "Show.S01.1080p", "save_path": str(folder.parent), "content_path": str(folder),
+             "category": "tv-sonarr", "progress": 1, "busy": False, "files": []}
+        items = [{"path": str(folder / "Show.S01E01.mkv"), "episodes": [{"id": 11}]}]
+        with mock.patch.dict(keeper.KEYS, {"sonarr": KEY}), mock.patch.object(keeper, "torrents", return_value=[t]), \
+                mock.patch.object(keeper, "sonarr", side_effect=fake_arr(items)):
+            keeper.handle_torrents(self.state)
+        self.assertNotEqual(rec["status"], "done")
+        self.assertIn("still importing", self.state.data["needs_look"]["abc"])
+
+
+class Symlinks(Loose):
+    """A symlink in Downloads is never followed: Radarr and Sonarr would move or read what it points at."""
+
+    def old(self, *paths: Path):
+        t = time.time() - 3600
+        for p in paths:
+            os.utime(p, (t, t), follow_symlinks=False)
+
+    def outside(self) -> Path:
+        d = Path(tempfile.mkdtemp(prefix="keeper-outside-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "secret.mkv").write_text("not yours")
+        return d / "secret.mkv"
+
+    def test_a_symlink_inside_a_loose_show_is_never_handed_to_sonarr(self):
+        secret = self.outside()
+        folder = self.download("Show.S01.1080p", ["Show.S01E01.mkv"])
+        os.symlink(secret, folder / "Show.S01E02.mkv")
+        self.old(folder / "Show.S01E02.mkv", folder)
+        items = [{"path": str(f), "episodes": [{"id": i}]} for i, f in enumerate(sorted(folder.iterdir()), 1)]
+        handed = []
+        show = {"tvdbId": 1, "title": "Show", "year": 2020, "id": 3}
+        with mock.patch.object(keeper, "classify", return_value={"kind": "tv", "why": "", "files": {}, "series": show}), \
+                mock.patch.object(keeper, "sonarr", side_effect=fake_arr(items, handed, "completed")), \
+                mock.patch.object(keeper.time, "sleep"):
+            keeper.tidy(self.state)
+        self.assertNotIn(str(folder / "Show.S01E02.mkv"), handed)
+        self.assertEqual(secret.read_text(), "not yours")
+        self.assertTrue((self.dl / "Files" / "Show.S01.1080p" / "Show.S01E02.mkv").is_symlink())
+
+    def test_a_loose_symlink_is_never_handed_to_radarr(self):
+        secret = self.outside()
+        link = self.dl / "Movie.2020.1080p.mkv"
+        os.symlink(secret, link)
+        self.old(link)
+        handed = []
+        movie = {"tmdbId": 1, "title": "Movie", "year": 2020, "id": 7}
+        with mock.patch.object(keeper, "classify", return_value={"kind": "movie", "why": "",
+                                                                 "files": {"Movie.2020.1080p.mkv": movie}}), \
+                mock.patch.object(keeper, "radarr", side_effect=fake_arr([{"path": str(link)}], handed, "completed")), \
+                mock.patch.object(keeper.time, "sleep"):
+            keeper.tidy(self.state)
+        self.assertEqual(handed, [])
+        self.assertEqual(secret.read_text(), "not yours")
+        self.assertTrue((self.dl / "Files" / "Movie.2020.1080p.mkv").is_symlink())
+
+    def test_a_broken_symlink_in_files_is_not_replaced(self):
+        (self.dl / "Files").mkdir()
+        os.symlink(self.dl / "gone", self.dl / "Files" / "notes.txt")
+        (self.dl / "notes.txt").write_text("mine")
+        self.old(self.dl / "notes.txt")
+        keeper.tidy(self.state)
+        self.assertTrue((self.dl / "Files" / "notes.txt").is_symlink())
+        self.assertEqual((self.dl / "Files" / "notes (2).txt").read_text(), "mine")
+
+    def test_an_app_folder_holding_only_a_symlink_is_not_empty(self):
+        empty_elsewhere = Path(tempfile.mkdtemp(prefix="keeper-outside-"))
+        self.addCleanup(shutil.rmtree, empty_elsewhere, True)
+        litter = self.dl / "movies"
+        litter.mkdir()
+        os.symlink(empty_elsewhere, litter / "link")
+        self.old(litter / "link", litter)
+        keeper.tidy(self.state)
+        self.assertFalse(litter.exists())
+        self.assertTrue((self.dl / "Files" / "movies" / "link").is_symlink())
+        self.assertTrue(empty_elsewhere.is_dir())
+
+
+class LibrarySymlinks(Seeding):
+    """A symlink in Media is not a copy of anything: the torrent's file it stands in for stays."""
+
+    def removals_with_link_in_media(self, target_of) -> list:
+        t = self.torrent({"movie.mkv": 5 * GB, "notes.txt": 0}, in_library={"movie.mkv"})
+        notes = Path(t["content_path"]) / "notes.txt"
+        link = self.dl / "Media" / "Movies" / "Pack (2020)" / "notes.txt"
+        target = target_of(notes)
+        notes.write_text("x" * len(target))  # the link's own size: a symlink is recorded by lstat
+        os.symlink(target, link)
+        return self.removals(t)
+
+    def test_a_symlink_to_the_torrents_own_file(self):
+        self.assertEqual(self.removals_with_link_in_media(str),
+                         [("torrent-remove", {"ids": ["abc"], "delete-local-data": False})])
+
+    def test_a_broken_symlink(self):
+        self.assertEqual(self.removals_with_link_in_media(lambda notes: str(self.dl / "gone" / "notes.txt")),
+                         [("torrent-remove", {"ids": ["abc"], "delete-local-data": False})])
+
+    def test_a_symlink_to_itself(self):
+        self.assertEqual(self.removals_with_link_in_media(lambda notes: "notes.txt"),
+                         [("torrent-remove", {"ids": ["abc"], "delete-local-data": False})])
+
+    def test_a_large_copy_that_is_not_a_hardlink_is_kept_without_reading_it(self):
+        t = self.torrent({"movie.mkv": 5 * GB, "movie.en.srt": 50_000}, in_library={"movie.mkv"})
+        shutil.copy(Path(t["content_path"]) / "movie.en.srt", self.dl / "Media" / "Movies" / "Pack (2020)")
+        with mock.patch.object(keeper, "COMPARE_MAX", 4, create=True):  # the subtitle is 12 bytes
+            self.assertEqual(self.removals(t), [("torrent-remove", {"ids": ["abc"], "delete-local-data": False})])
+
+
+class DryRun(Seeding):
+    def test_a_dry_run_keeps_no_state(self):
+        t = self.torrent({"movie.mkv": 5 * GB, "movie.en.srt": 50_000}, in_library={"movie.mkv"})
+        with mock.patch.object(keeper, "DRY_RUN", True), mock.patch.dict(keeper.KEYS, clear=True), \
+                found_keys("radarr"), mock.patch.object(keeper, "QBIT", ""), \
+                mock.patch.object(keeper, "torrents", return_value=[t]), \
+                mock.patch.object(keeper, "transmission", return_value={}):
+            keeper.tick(self.state, hourly=False)
+        self.assertEqual(self.state.data["kept"], {})
+        self.assertFalse(web.STATE_FILE.exists())
 
 
 if __name__ == "__main__":

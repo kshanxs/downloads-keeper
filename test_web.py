@@ -78,6 +78,12 @@ class Form(unittest.TestCase):
             login, errors = web.apply_form({"remote_user": ["me"], "remote_password": [password]}, {}, "")[1:]
             self.assertEqual((login, len(errors)), (None, 1))
 
+    def test_the_password_length_is_counted_and_explained_in_bytes(self):
+        errors = web.apply_form({"remote_user": ["me"], "remote_password": ["é" * 129]}, {}, "")[2]
+        self.assertIn("8 to 256 bytes", errors[0])
+        self.assertEqual(web.apply_form({"remote_user": ["me"], "remote_password": ["é" * 4]}, {}, "")[1:],
+                         (("me", "é" * 4), []))
+
     def test_hash_refuses_a_password_over_256_bytes(self):
         with self.assertRaises(ValueError):
             web.sha256_crypt("x" * 257)
@@ -247,6 +253,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Tick(DataDir):
+    def setUp(self):
+        super().setUp()
+        for name in ("MOVIE_ROOT", "TV_ROOT"):  # the library roots are made on every tick
+            patch = mock.patch.object(keeper, name, str(web.DATA / name))
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_without_radarr_key_nothing_runs_and_the_page_says_why(self):
         state = keeper.State(web.STATE_FILE)
         with mock.patch.dict(os.environ, {"RADARR_KEY": "", "FOUND_RADARR_KEY": ""}), \
