@@ -65,6 +65,8 @@ Downloads/
 Anything it cannot match is listed under "Needs you" on the app's page, with why and where to fix it,
 and under "Needs a look" in `Keeper report.md`, as is a torrent or download that an app refused (the
 others are still sorted; it is tried again every minute). Sort it in Radarr → Wanted → Manual Import.
+An entry clears by itself once its torrent is no longer in Transmission or its download is no longer in
+Downloads or `Files/`.
 The keeper never deletes your files. It removes only empty folders, and anything left next to an
 imported pyLoad download (an nfo, your notes, photos) moves into `Files/`.
 

@@ -370,6 +370,7 @@ SENTENCES = {  # an event's kind (State.event) -> its data as (what happened, wh
     "to_files": _to_files,
     "needs_look": lambda d: (NEED_EVENTS.get(d.get("need"), lambda d: f"Could not sort {d['name']}")(d),
                              look_reason(d.get("need", ""), d)[0]),
+    "need_cleared": lambda d: (f"Took {d['name']} off Needs you", f"It is no longer in {d['where']}."),
     "settings": lambda d: (
         f"Put back {d['app']}'s {and_list(dict.fromkeys(SETTING_NAMES.get(k, k) for k in d['keys']))}", RESET_WHY),
     "client": _client,

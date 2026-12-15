@@ -32,7 +32,9 @@ A torrent or loose item that fails (an app refusing it, a folder that cannot be 
 Needs a look and tried again next tick; the others are still handled.
 
 Each tick also asks every app the page shows whether it answers (check_apps), and every step records what it
-did as an event with a kind and its facts, which the page turns into plain sentences (web.sentence).
+did as an event with a kind and its facts, which the page turns into plain sentences (web.sentence). An entry
+under Needs a look is dropped once what it is about is gone: its torrent left Transmission, or its download
+left the place it was left in (prune_needs).
 
 API keys are looked up again on every tick (web.api_keys), so a key saved on the page works at once.
 """
@@ -982,6 +984,9 @@ def move_to_files(state: State, p: Path, why: str) -> None:
         i += 1
     if not DRY_RUN:
         shutil.move(str(p), str(dest))
+        look = state.data["needs_look"].get(p.name)
+        if isinstance(look, dict):
+            look["path"] = f"Files/{dest.name}"  # where it waits for the owner now (prune_needs)
     state.event(f"moved loose item into Files/: {p.name}", "to_files", name=p.name, dest=dest.name, why=why)
 
 
@@ -1029,6 +1034,61 @@ def tidy(state: State) -> None:
         except Exception as e:  # one item an app refuses, or that cannot be read or moved, must not stop the rest
             errors[f"loose error {p.name}"] = loose_error(p.name, e)
     set_errors(state, "loose error ", errors)
+
+
+# ----------------------------------------------------------------------------- needs a look that are gone
+
+def need_subject(key: str, look) -> tuple[str, str]:
+    """What a Needs a look entry is about: ("torrent", its hash) or ("loose", the download's name), or ("", "")
+    for an entry this version cannot place. Torrent entries are keyed by hash and loose ones by name, either alone
+    or after "torrent error " or "loose error "; an entry from 1.0.3 or older is its text alone."""
+    source = look.get("source") if isinstance(look, dict) else \
+        "torrent" if str(look).startswith('torrent "') else "loose" if str(look).startswith('loose download "') else ""
+    if source == "torrent":
+        return source, key.removeprefix("torrent error ")
+    if source == "loose":
+        return source, key.removeprefix("loose error ")
+    return "", ""
+
+
+def loose_places(name: str, look, files: list[str]) -> list[Path]:
+    """Where a loose download a Needs a look entry is about may be now. move_to_files records its place in Files/;
+    without one (an older entry) it is in Downloads, or in Files/ under its name or a numbered one (`files`)."""
+    if isinstance(look, dict) and look.get("path"):
+        return [DOWNLOADS / look["path"]]
+    stem, suffix = Path(name).stem, Path(name).suffix
+    numbered = re.compile(rf"{re.escape(stem)} \(\d+\){re.escape(suffix)}|{re.escape(name)} \(\d+\)")
+    return [DOWNLOADS / name, DOWNLOADS / "Files" / name] + [DOWNLOADS / "Files" / f for f in files if numbered.fullmatch(f)]
+
+
+def prune_needs(state: State) -> None:
+    """Drops each Needs a look entry whose subject is gone: a torrent no longer in Transmission, or a loose download
+    no longer where it was left. One whose import is still followed stays, and so does an entry this version cannot
+    place. While Transmission does not answer, or Downloads cannot be read, nothing is known about what is gone,
+    so those entries stay."""
+    try:
+        hashes = {t["hashString"].lower() for t in transmission("torrent-get", fields=["hashString"]).get("torrents", [])}
+    except (OSError, RuntimeError, ValueError):  # not answering: its own status on the page says so
+        hashes = None
+    try:
+        os.listdir(DOWNLOADS)  # unreadable: nothing is known about what is in it
+        files = os.listdir(DOWNLOADS / "Files") if os.path.lexists(DOWNLOADS / "Files") else []
+    except OSError:
+        files = None
+    for key, look in list(state.data["needs_look"].items()):
+        source, subject = need_subject(key, look)
+        if source == "torrent" and hashes is not None and subject not in hashes:
+            where = "Transmission"
+        elif source == "loose" and files is not None and subject not in state.data["pyload"] and \
+                not any(os.path.lexists(p) for p in loose_places(subject, look, files)):
+            where = "Files/" if isinstance(look, dict) and str(look.get("path", "")).startswith("Files/") else "Downloads"
+        else:
+            continue
+        name = look.get("name") if isinstance(look, dict) else None
+        name = name or (str(look).split('"')[1] if str(look).count('"') >= 2 else subject)
+        state.unflag(key)
+        state.event(f"no longer needs a look (not in {where} any more): {name}", "need_cleared", name=name,
+                    source=source, where=where)
 
 
 # ----------------------------------------------------------------------------- settings drift + report
@@ -1292,13 +1352,18 @@ def tick(state: State, hourly=()) -> None:
     problems = state.data["problems"]  # step -> its latest failure; a step that runs fine clears its entry
     steps = [("Creating Media/Movies and Media/TV", make_library_roots),  # with or without a Radarr key
              ("Checking the apps", check_apps)]  # the page shows which apps answer, also without a Radarr key
+    keyed = [("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),
+             ("Tidying Downloads", tidy)]
+    clear = ("Clearing what is gone", prune_needs)  # after the steps that flag, before the report lists them
     if KEYS["radarr"]:
         problems.pop("Radarr API key", None)
-        steps += [("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),
-                  ("Tidying Downloads", tidy)]
+        steps += keyed + [clear]
         steps += [(label, step) for label, step in ((SETTINGS_STEP, fix_settings), (REPORT_STEP, report))
                   if label in hourly]
     else:
+        steps.append(clear)
+        for label in [label for label, _ in keyed] + list(HOURLY):
+            problems.pop(label, None)  # it did not run, so an old failure of it is not what needs the owner now
         problems["Radarr API key"] = "not found in Radarr's settings. Paste it under Settings."
     for label, step in steps:
         try:

@@ -13,6 +13,12 @@
   reason), so the page and the report say it in plain words. Older entries still show their text.
 - **A Jellyfin library on all of Downloads** is noted once when it appears, not every hour, and stays
   under Needs you while it lasts.
+- **Needs you forgets what is gone.** An entry clears once its torrent is no longer in Transmission or its
+  download is no longer in Downloads or Files/, and the activity list says so. Before, the header could
+  say "N things need you" forever. Without a Radarr key, only the missing key is listed, not the old errors
+  of steps that cannot run.
+- **1.0.3's notes read as sentences:** an import still running says where to look, a failed pyLoad import
+  says it stayed in Downloads and why, and an item that failed this run says it is tried again.
 
 ## 1.0.3
 

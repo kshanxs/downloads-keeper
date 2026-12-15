@@ -459,6 +459,8 @@ class Sentences(unittest.TestCase):
          "Moved notes.txt into Files/ as notes (2).txt", "not a movie or show"),
         (dict(kind="needs_look", need="unmatched", name="X", app="Radarr", detail="has a year but no movie matched"),
          "Could not sort X", "found no match for its name"),
+        (dict(kind="need_cleared", name="X", source="torrent", where="Transmission"), "Took X off Needs you",
+         "no longer in Transmission"),
         (dict(kind="settings", app="Transmission", keys=["seedRatioLimited", "seedRatioLimit", "download-dir"]),
          "Put back Transmission's seeding ratio and download folder", "Umbrel's media set-up"),
         (dict(kind="client", app="Sonarr", client="qBittorrent"), "Turned qBittorrent off in Sonarr again",

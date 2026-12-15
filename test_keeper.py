@@ -706,6 +706,104 @@ class OneBadItem(Loose):
                 self.assertIn("tried again every minute", fix)
 
 
+class StaleNeeds(Loose):
+    """Needs you drops what is gone (a torrent no longer in Transmission, a download no longer where it was left)
+    and keeps everything else."""
+
+    def prune(self, hashes=(), down=False):
+        reply = {"torrents": [{"hashString": h} for h in hashes]}
+        refused = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        with mock.patch.object(keeper, "transmission", side_effect=refused if down else lambda *a, **k: reply):
+            keeper.prune_needs(self.state)
+        return set(self.state.data["needs_look"])
+
+    def cleared(self) -> list[tuple[str, str]]:
+        return [web.sentence(e) for e in self.state.data["events"] if len(e) > 2 and e[2]["kind"] == "need_cleared"]
+
+    def test_a_torrent_need_clears_once_the_torrent_leaves_transmission(self):
+        self.state.flag("abc", 'torrent "Kept": has a year but no movie matched', "unmatched", name="Kept",
+                        source="torrent", app="Radarr", detail="has a year but no movie matched")
+        self.state.flag("torrent error def", 'torrent "Gone": OSError: x (tried again every run)', "error",
+                        name="Gone", source="torrent", detail="OSError: x")
+        self.state.data["needs_look"]["0ld"] = 'torrent "Older": import failed: Radarr found nothing'  # 1.0.3
+        self.assertEqual(self.prune(hashes=["ABC"]), {"abc"})
+        self.assertEqual(self.cleared(), [("Took Older off Needs you", "It is no longer in Transmission."),
+                                          ("Took Gone off Needs you", "It is no longer in Transmission.")])
+
+    def test_torrent_needs_stay_while_transmission_does_not_answer(self):
+        self.state.flag("abc", 'torrent "X": import failed', "import_failed", name="X", source="torrent")
+        self.assertEqual(self.prune(down=True), {"abc"})
+        self.assertEqual(self.cleared(), [])
+
+    def test_a_loose_need_follows_its_download_into_files_and_clears_once_it_is_gone(self):
+        self.download("Holiday.2019", ["movie.mkv"])
+        (self.dl / "Files" / "Holiday.2019").mkdir(parents=True)  # an older item with the same name
+        with mock.patch.object(keeper, "classify", return_value={"kind": "look", "files": {},
+                                                                 "why": "has a year but no movie matched"}):
+            keeper.tidy(self.state)
+        look = self.state.data["needs_look"]["Holiday.2019"]
+        self.assertEqual(look["path"], "Files/Holiday.2019 (2)")
+        self.assertIn("It is in Files/Holiday.2019 (2) now.", web.look_reason(look["kind"], look)[1])
+        shutil.rmtree(self.dl / "Files" / "Holiday.2019")  # the older item, not this one
+        self.assertEqual(self.prune(), {"Holiday.2019"})
+        shutil.rmtree(self.dl / "Files" / "Holiday.2019 (2)")  # the owner sorted it
+        self.assertEqual(self.prune(), set())
+        self.assertEqual(self.cleared(), [("Took Holiday.2019 off Needs you", "It is no longer in Files/.")])
+
+    def test_a_loose_need_stays_while_its_import_runs_or_its_download_is_there(self):
+        self.state.data["pyload"]["Moving.2020"] = {"app": "Radarr", "command": 1, "posted": 0, "files": 1,
+                                                    "problems": [], "titles": ["Moving (2020)"], "look": ""}
+        self.state.flag("Moving.2020", 'loose download "Moving.2020": Radarr is still importing it', "still_importing",
+                        name="Moving.2020", source="loose", app="Radarr")  # Radarr already moved the file out
+        self.download("Stuck.2021", ["movie.mkv"])
+        self.state.flag("loose error Stuck.2021", 'loose download "Stuck.2021": OSError: x', "error", name="Stuck.2021",
+                        source="loose", detail="OSError: x")
+        self.assertEqual(self.prune(), {"Moving.2020", "loose error Stuck.2021"})
+
+    def test_an_older_loose_need_is_looked_for_in_downloads_and_files(self):
+        for name in ("A.2020 (3)", "B (2).mkv"):
+            (self.dl / "Files").mkdir(exist_ok=True)
+            (self.dl / "Files" / name).write_text("x")
+        looks = self.state.data["needs_look"]
+        looks["A.2020"] = 'loose download "A.2020": has a year but no movie matched (moved to Files/)'
+        looks["B.mkv"] = 'loose download "B.mkv": import failed: Radarr found nothing (moved to Files/)'
+        looks["C.2022"] = 'loose download "C.2022": holds symlinks, so it was not imported (moved to Files/)'
+        looks["note"] = "something another version wrote"
+        self.assertEqual(self.prune(), {"A.2020", "B.mkv", "note"})
+        self.assertEqual(self.cleared(), [("Took C.2022 off Needs you", "It is no longer in Downloads.")])
+
+    def test_loose_needs_stay_while_downloads_cannot_be_read(self):
+        self.state.flag("Gone.2020", 'loose download "Gone.2020": import failed', "import_failed", name="Gone.2020",
+                        source="loose")
+        with mock.patch.object(keeper.os, "listdir", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(self.prune(), {"Gone.2020"})
+
+    def test_the_header_stops_counting_what_is_gone(self):
+        self.state.flag("abc", 'torrent "X": import failed', "import_failed", name="X", source="torrent")
+        self.state.data["problems"]["Sorting Transmission torrents"] = "URLError: down"
+        now = time.time()
+        self.state.data["last_run"] = now
+        self.assertEqual(web.overall(self.state.data, web.needs_you(self.state.data, now), now).label,
+                         "2 things need you")
+        with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr"), \
+                mock.patch.object(keeper, "check_apps"), mock.patch.object(keeper, "handle_torrents"), \
+                mock.patch.object(keeper, "enforce_seed_time"), mock.patch.object(keeper, "tidy"), \
+                mock.patch.object(keeper, "transmission", return_value={"torrents": []}):
+            keeper.tick(self.state, hourly=())
+        now = self.state.data["last_run"]
+        self.assertEqual(web.overall(self.state.data, web.needs_you(self.state.data, now), now).label, "All good")
+
+    def test_without_a_radarr_key_only_the_missing_key_needs_you(self):
+        self.state.data["problems"] = {"Sorting Transmission torrents": "URLError: down",
+                                       "Writing the report": "OSError: disk full"}
+        self.state.flag("abc", 'torrent "X": import failed', "import_failed", name="X", source="torrent")
+        with mock.patch.dict(keeper.KEYS, clear=True), found_keys(), mock.patch.object(keeper, "check_apps"), \
+                mock.patch.object(keeper, "transmission", return_value={"torrents": []}):
+            keeper.tick(self.state, hourly=HOURLY)
+        now = self.state.data["last_run"]
+        self.assertEqual([n.title for n in web.needs_you(self.state.data, now)], ["Radarr has no API key"])
+
+
 class Settings(Downloads):
     def test_one_unreachable_app_does_not_skip_the_others(self):
         down = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
