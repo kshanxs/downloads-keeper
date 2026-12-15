@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.3
+
+- **A slow import no longer stalls the keeper.** It asks Radarr or Sonarr for an import once and checks
+  on it every minute without waiting, so unticking, sorting, seeding limits, settings and the report
+  keep running. 1.0.2 waited up to 10 minutes on every run and asked again each time.
+- **An import still running is not a failure.** A torrent stays unsorted until its import ends, and the
+  "still importing" note clears when it does.
+- **A failed import leaves the download in place.** A pyLoad download whose import failed stays in
+  Downloads and the report lists it, since part of it may already be in the library.
+- **Folders holding a torrent are left alone,** however deep the torrent saves inside them.
+- **One app, torrent or download that fails no longer stops the rest.** Each is listed under Needs a
+  look and tried again next run. Media/Movies and Media/TV are made even without a Radarr key.
+- **The report keeps its own hour,** even while the settings check is retried every minute.
+- **A broken symlink at the top of Downloads moves to Files,** and a folder whose only videos are
+  symlinks gets a note.
+- **The page refuses a bad Content-Length and a NUL in a password,** and shows a report table that is
+  only a separator line.
+
 ## 1.0.2
 
 - **Media/Movies and Media/TV are made first,** on every run, even while the other apps are still

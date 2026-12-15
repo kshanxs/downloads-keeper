@@ -38,16 +38,18 @@ class Clock:
 
 class FakeArr:
     """Radarr or Sonarr offering `items` for a manual import. Every ManualImport command it was given is at
-    `status`; a movie has its file once the import completed."""
+    `status`; a movie has its file once the import completed. With `moves`, the files it is given leave at once."""
 
-    def __init__(self, items: list[dict], status: str = "started"):
-        self.items, self.status, self.posted = items, status, []
+    def __init__(self, items: list[dict], status: str = "started", moves: bool = False):
+        self.items, self.status, self.posted, self.moves = items, status, [], moves
 
     def __call__(self, method, path, body=None, **params):
         if path == "/manualimport":
             return self.items
         if (method, path) == ("POST", "/command"):
             self.posted.append(body)
+            for f in body["files"] if self.moves else []:
+                os.unlink(f["path"])
             return {"id": len(self.posted)}
         if path.startswith("/command/"):
             return {"status": self.status, "message": "Radarr said no" if self.status == "failed" else ""}
@@ -293,12 +295,12 @@ class Loose(Downloads):
             os.utime(p, (old, old))
         return folder
 
-    def imported(self, video: Path):
-        """What a successful import does: Radarr or Sonarr moves the video out."""
-        def run(*args, **kwargs):
-            video.unlink()
-            return 1, []
-        return run
+    def sorted(self, app: str, items: list[dict]) -> None:
+        """Two runs while Radarr or Sonarr (`app`) moves what it is given at once: the first asks for the import,
+        the second finds it completed."""
+        with mock.patch.object(keeper, app, side_effect=FakeArr(items, "completed", moves=True)):
+            keeper.tidy(self.state)
+            keeper.tidy(self.state)
 
 
 class LooseLeftovers(Loose):
@@ -309,9 +311,8 @@ class LooseLeftovers(Loose):
         (self.dl / "Files" / "Movie.2020.1080p").mkdir(parents=True)  # an older item with the same name
         movie = {"tmdbId": 1, "title": "Movie", "year": 2020, "id": 7}
         with mock.patch.object(keeper, "classify", return_value={"kind": "movie", "why": "",
-                                                                 "files": {"Movie.2020.1080p/movie.mkv": movie}}), \
-                mock.patch.object(keeper, "manual_import", side_effect=self.imported(folder / "movie.mkv")):
-            keeper.tidy(self.state)
+                                                                 "files": {"Movie.2020.1080p/movie.mkv": movie}}):
+            self.sorted("radarr", [{"path": str(folder / "movie.mkv")}])
         self.assertFalse(folder.exists())
         self.assertEqual((self.dl / "Files" / "Movie.2020.1080p (2)" / "notes.txt").read_text(), "my own notes.txt")
         self.assertFalse((self.dl / "Files" / "Movie.2020.1080p (2)" / "Subs").exists())
@@ -319,9 +320,8 @@ class LooseLeftovers(Loose):
     def test_photos_next_to_episodes_move_to_files(self):
         folder = self.download("Show.S01.1080p", ["Show.S01E01.mkv", "Photos/beach.jpg"])
         show = {"tvdbId": 1, "title": "Show", "year": 2020, "id": 3}
-        with mock.patch.object(keeper, "classify", return_value={"kind": "tv", "why": "", "files": {}, "series": show}), \
-                mock.patch.object(keeper, "sonarr_import", side_effect=self.imported(folder / "Show.S01E01.mkv")):
-            keeper.tidy(self.state)
+        with mock.patch.object(keeper, "classify", return_value={"kind": "tv", "why": "", "files": {}, "series": show}):
+            self.sorted("sonarr", [{"path": str(folder / "Show.S01E01.mkv"), "episodes": [{"id": 11}]}])
         self.assertEqual((self.dl / "Files" / "Show.S01.1080p" / "Photos" / "beach.jpg").read_text(),
                          "my own Photos/beach.jpg")
 
@@ -329,9 +329,8 @@ class LooseLeftovers(Loose):
         folder = self.download("Movie.2021", ["movie.mkv", "Subs/"])
         movie = {"tmdbId": 2, "title": "Movie", "year": 2021, "id": 8}
         with mock.patch.object(keeper, "classify", return_value={"kind": "movie", "why": "",
-                                                                 "files": {"Movie.2021/movie.mkv": movie}}), \
-                mock.patch.object(keeper, "manual_import", side_effect=self.imported(folder / "movie.mkv")):
-            keeper.tidy(self.state)
+                                                                 "files": {"Movie.2021/movie.mkv": movie}}):
+            self.sorted("radarr", [{"path": str(folder / "movie.mkv")}])
         self.assertFalse(folder.exists())
         self.assertEqual(list((self.dl / "Files").iterdir()), [])
 
@@ -540,6 +539,24 @@ class ImportInFlight(Loose):
             radarr.status = "completed"
             self.runs(keeper.handle_torrents, 1)
         self.assertEqual((len(radarr.posted), rec["status"]), (1, "done"))
+
+    def test_an_import_whose_result_could_not_be_read_is_asked_about_again_not_posted_again(self):
+        t, rec = self.torrent("movie")
+        radarr, failed = FakeArr([{"path": os.path.join(t["content_path"], "video.mkv")}]), []
+
+        def once_down(method, path, body=None, **params):
+            if path.startswith("/movie/") and not failed:
+                failed.append(path)
+                raise urllib.error.URLError("Radarr restarting")
+            return radarr(method, path, body, **params)
+
+        with mock.patch.object(keeper, "torrents", return_value=[t]), \
+                mock.patch.object(keeper, "radarr", side_effect=once_down):
+            self.runs(keeper.handle_torrents, 1)
+            radarr.status = "completed"
+            self.runs(keeper.handle_torrents, 2)
+        self.assertEqual((len(failed), len(radarr.posted), rec["status"]), (1, 1, "done"))
+        self.assertEqual(self.state.data["needs_look"], {})
 
     def test_a_torrent_still_importing_is_not_done_and_its_note_clears_when_it_is(self):
         t, rec = self.torrent("tv")
@@ -792,7 +809,7 @@ class DryRun(Seeding):
                 found_keys("radarr"), mock.patch.object(keeper, "QBIT", ""), \
                 mock.patch.object(keeper, "torrents", return_value=[t]), \
                 mock.patch.object(keeper, "transmission", return_value={}):
-            keeper.tick(self.state, hourly=False)
+            keeper.tick(self.state, hourly=())
         self.assertEqual(self.state.data["kept"], {})
         self.assertFalse(web.STATE_FILE.exists())
 

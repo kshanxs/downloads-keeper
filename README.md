@@ -39,8 +39,9 @@ Downloads/
   against TMDB through Radarr. A movie (or a pack of movies) moves to `Torrents/Movies`, gets seeding
   limits (ratio 2 or 7 days, then stop) and is added to Radarr without a search. When it finishes,
   Radarr imports it as a hardlink into `Media/Movies/Title (Year) [tmdbid-N]/` (no extra space) and
-  tells Jellyfin. If Radarr cannot do it alone within 3 minutes (packs, odd names), the keeper imports
-  each file explicitly. After seeding, the torrent is removed from Transmission (by Radarr at ratio 2,
+  tells Jellyfin. If Radarr cannot do it alone within 3 minutes (packs, odd names), the keeper asks it
+  to import each file explicitly, once, and checks on that import every minute without waiting for it
+  (one still running after 10 minutes is listed until it ends). After seeding, the torrent is removed from Transmission (by Radarr at ratio 2,
   by the keeper after 7 days, only once the library copy exists); the library copy stays. The keeper
   deletes the torrent's own files only when `Media/` has a copy of every one of them: a hardlink, or a
   file with the same name, size and bytes (compared up to 64 MB; a symlink in `Media/` never counts).
@@ -54,13 +55,15 @@ Downloads/
   tell Jellyfin. The keeper leaves these alone.
 - **pyLoad:** it saves to the top of Downloads. Once a loose item there has not changed for 30 minutes,
   a movie or show is moved into the library through Radarr or Sonarr and anything else moves into `Files/`.
-  While Radarr or Sonarr is still importing it (more than 10 minutes), the item stays where it is. An item
-  holding symlinks is never imported, since Radarr and Sonarr would follow them: it moves into `Files/`
-  as it is and the report says so.
+  While Radarr or Sonarr is still importing it, the item stays where it is. If the import fails, the item
+  stays in Downloads (part of it may already be in the library) and the report lists it. An item holding
+  symlinks is never imported, since Radarr and Sonarr would follow them: it moves into `Files/` as it is
+  and the report says so. A folder holding a torrent's files, at any depth, is never touched.
 - **Added in qBittorrent:** never touched. Other torrents in Transmission (music, software, unknown)
   stay where they are.
 
-Anything it cannot match is listed under "Needs a look" in `Keeper report.md` and on the app's page.
+Anything it cannot match is listed under "Needs a look" in `Keeper report.md` and on the app's page, as is
+a torrent or download that an app refused (the others are still sorted; it is tried again every minute).
 Sort it in Radarr → Wanted → Manual Import. The keeper never deletes your files. It removes only empty
 folders, and anything left next to an imported pyLoad download (an nfo, your notes, photos) moves into
 `Files/`.
@@ -68,8 +71,9 @@ folders, and anything left next to an imported pyLoad download (an nfo, your not
 `Media/Movies` and `Media/TV` are created whenever they are missing, before anything else runs. Every
 hour it also puts drifted settings back: qBittorrent and Transmission folders, Transmission's seeding
 ratio, Radarr's and Sonarr's root folders, and Radarr and Sonarr downloading through Transmission
-(qBittorrent disabled there). When an app does not answer yet (right after the Umbrel starts), this check
-runs again a minute later instead of an hour later. Umbrel's
+(qBittorrent disabled there). Each app is checked on its own, so one that does not answer yet (right after
+the Umbrel starts) does not hold up the others, and the check runs again a minute later instead of an hour
+later. The report keeps its own hourly clock. Umbrel's
 media-app set-up can reset these when an app is reinstalled. With Prowlarr it notes once each time an
 indexer proxy such as FlareSolverr appears (Umbrel's Prowlarr app ships one, and an update brings it
 back), and with a Jellyfin key it warns when a Jellyfin library points at all of Downloads.

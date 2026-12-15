@@ -186,7 +186,7 @@ def apply_form(form: dict[str, list[str]], saved: dict[str, str], current_user: 
     if password:
         if not USER_RE.match(user):
             errors.append("The Transmission username can use letters, digits and . _ @ - (up to 64).")
-        elif not MIN_PASSWORD <= len(password.encode()) <= MAX_PASSWORD or "\n" in password:
+        elif not MIN_PASSWORD <= len(password.encode()) <= MAX_PASSWORD or "\n" in password or "\0" in password:
             errors.append(f"The Transmission password needs {MIN_PASSWORD} to {MAX_PASSWORD} bytes "
                           "(a letter or digit is one byte, an accented letter or emoji 2 to 4).")
         else:
@@ -236,7 +236,7 @@ def markdown(text: str) -> str:
         nonlocal block, rows
         if block == "ul":
             out.append("</ul>")
-        elif block == "table":
+        elif block == "table" and rows:  # a separator line alone has no header
             head, *body = rows
             out.append("<table><thead><tr>" + "".join(f"<th>{esc(c)}</th>" for c in head) + "</tr></thead><tbody>"
                        + "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>" for r in body)
@@ -390,7 +390,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, b"Not found")
         if not same_origin(self.headers):
             return self.send(403, b"Forbidden")
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            return self.send(400, b"Bad request")
         if length > 65536:
             return self.send(413, b"Too large")
         form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
