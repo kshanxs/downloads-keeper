@@ -343,9 +343,12 @@ class NoQbittorrent(unittest.TestCase):
         http.assert_not_called()
 
 
-class BadInput(Server):
+class BadInput(DataDir):
     def post_with_length(self, length: str) -> int:
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        server = web.serve(port=0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
         self.addCleanup(conn.close)
         conn.putrequest("POST", "/settings")
         conn.putheader("Content-Length", length)
