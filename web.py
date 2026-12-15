@@ -1,4 +1,5 @@
-"""Downloads keeper's own page: status, the latest Keeper report, and settings. Standard library only.
+"""Downloads keeper's own page: what it does, how the apps connect and whether each answers, what needs the
+owner, what it did and why, and settings. Standard library only; app.js (served here) refreshes the live parts.
 
 On Umbrel the app proxy puts this page behind the Umbrel login. Files in DATA_DIR (the app's data folder):
 
@@ -14,8 +15,10 @@ The page writes only api-keys.json and the htpasswd file; the keeper loop writes
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import html
+import itertools
 import json
 import os
 import re
@@ -217,6 +220,7 @@ SEED_RATIO = float(ENV("SEED_RATIO", "2"))
 SEED_MINUTES = int(ENV("SEED_MINUTES", str(7 * 24 * 60)))
 RADARR_GRACE = int(ENV("RADARR_GRACE", "180"))
 IMPORT_NOTE = 600  # seconds before an import still running is listed
+INTERVAL = int(ENV("INTERVAL", "60"))
 
 MEDIA = {"Radarr": "Media/Movies", "Sonarr": "Media/TV"}
 SETTING_NAMES = {  # Transmission's and qBittorrent's setting names, as the page says them
@@ -624,82 +628,397 @@ def markdown(text: str) -> str:
 
 
 CSS = """
-:root { color-scheme: light dark; --bg: #f7f7f5; --fg: #1c1c1e; --muted: #6b6b70; --line: #dcdcd8;
-  --card: #ffffff; --accent: #2f6f5e; --warn: #9a4d00; }
-@media (prefers-color-scheme: dark) { :root { --bg: #19191b; --fg: #ededed; --muted: #a0a0a6; --line: #333336;
-  --card: #222225; --accent: #7cc7b1; --warn: #f0a35e; } }
+:root { color-scheme: light dark;
+  --bg: #fafafa; --card: #ffffff; --raised: #f4f4f5; --line: rgba(23,23,23,.09); --line-strong: rgba(23,23,23,.18);
+  --fg: #171717; --fg2: #525252; --fg3: #6b6b6b; --accent: #2f6f5e; --on-accent: #ffffff;
+  --accent-line: rgba(47,111,94,.5); --good: #2f9e6a; --warn: #b7791f; --bad: #d93636; --off: #9a9a9a;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; --lift: 0 1px 2px rgba(0,0,0,.05); }
+@media (prefers-color-scheme: dark) { :root {
+  --bg: #141415; --card: #19191b; --raised: #232325; --line: rgba(237,237,237,.08); --line-strong: rgba(237,237,237,.16);
+  --fg: #ededed; --fg2: #a1a1a6; --fg3: #8b8b91; --accent: #7cc7b1; --on-accent: #10201b;
+  --accent-line: rgba(124,199,177,.5); --good: #4cc38a; --warn: #e0a64a; --bad: #e5484d; --off: #6e6e75; --lift: none; } }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
-main { max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }
-h1 { font-size: 22px; margin: 0 0 4px; }
-h2 { font-size: 17px; margin: 32px 0 8px; }
-h3 { font-size: 15px; margin: 20px 0 6px; }
-.muted { color: var(--muted); }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
-.notice { border-color: var(--accent); }
-.problem { color: var(--warn); }
-table { border-collapse: collapse; width: 100%; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-ul { padding-left: 20px; margin: 6px 0; }
-li { overflow-wrap: anywhere; }
-label { display: block; margin: 10px 0 4px; font-weight: 600; }
-input[type=text], input[type=password] { width: 100%; max-width: 420px; padding: 7px 9px; font: inherit;
-  color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
-.check { font-weight: 400; display: inline; margin-left: 8px; }
-button { margin-top: 16px; padding: 8px 18px; font: inherit; font-weight: 600; color: var(--card);
-  background: var(--accent); border: 0; border-radius: 6px; cursor: pointer; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); text-underline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
+.top { background: var(--card); border-bottom: 1px solid var(--line); padding: 28px 0 24px; }
+.title { display: flex; align-items: center; gap: 12px; }
+h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 24px; font-weight: 500; line-height: 1.2; }
+h1 .ac { stroke: var(--accent); }
+.version { margin-left: auto; font: 12px/16px var(--mono); color: var(--fg3); }
+.lede { margin: 8px 0 0; max-width: 40rem; font-size: 16px; color: var(--fg2); }
+.state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-top: 20px; }
+.overall { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; }
+.overall .headline { font-size: 18px; font-weight: 500; overflow-wrap: anywhere; }
+.overall .detail { color: var(--fg2); }
+.overall a.detail { text-decoration-color: var(--line-strong); }
+.run { margin: 0; font-size: 13px; color: var(--fg3); }
+.dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--off); }
+.overall .dot { align-self: center; width: 10px; height: 10px; margin-right: 2px; }
+.st, .need-h, .empty { display: grid; grid-template-columns: 8px minmax(0, 1fr); column-gap: 8px; align-items: start; }
+.st .dot, .need-h .dot, .empty .dot { margin-top: calc(.75em - 4px); }  /* centred on the first line (line-height 1.5) */
+.dot.good { background: var(--good); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+.dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--off); }
+section { margin-top: 48px; }
+h2 { margin: 0; font-size: 18px; font-weight: 500; }
+.sub { margin: 4px 0 16px; color: var(--fg2); }
+.flow, .nodes, .folders, .needs, .events, .rules { list-style: none; margin: 0; padding: 0; }
+.flow { display: grid; gap: 40px; }
+.stage { position: relative; min-width: 0; }
+.stage-h { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--fg2); }
+.stage:not(:last-child)::after { content: "\\2193"; position: absolute; left: 50%; bottom: -32px; transform: translateX(-50%);
+  font-size: 18px; line-height: 24px; color: var(--fg3); }
+.nodes { display: grid; gap: 8px; }
+.node { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; box-shadow: var(--lift); }
+.node-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.name { font-weight: 500; }
+.role { font-size: 13px; color: var(--fg3); }
+.st { margin: 4px 0 0; font-size: 13px; }
+.st .muted { grid-column: 2; color: var(--fg3); overflow-wrap: anywhere; }
+.use { margin: 6px 0 0; font-size: 13px; line-height: 1.45; color: var(--fg2); }
+.node.keeper { border-color: var(--accent-line); }
+.node.keeper .role { color: var(--accent); }
+.folders { display: grid; gap: 10px; margin-top: 10px; }
+.folders li { display: grid; gap: 2px; font-size: 13px; color: var(--fg2); }
+.folder { justify-self: start; position: relative; margin-top: 5px; padding: 1px 8px; font: 12px/18px var(--mono);
+  color: var(--fg); background: var(--raised); border: 1px solid var(--line-strong); border-radius: 0 6px 6px 6px; }
+.folder::before { content: ""; position: absolute; left: -1px; top: -6px; width: 18px; height: 6px; background: var(--raised);
+  border: 1px solid var(--line-strong); border-bottom: 0; border-radius: 4px 4px 0 0; }
+.sizes { margin: 10px 0 0; font: 12px/16px var(--mono); color: var(--fg3); font-variant-numeric: tabular-nums; }
+.cols { display: grid; gap: 0 48px; }
+.needs { display: grid; gap: 8px; }
+.need { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; }
+.need.bad { border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
+.need h3 { margin: 0; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
+.need .meta { grid-column: 2; font: 12px/16px var(--mono); color: var(--fg3); }
+.why { margin: 4px 0 0; color: var(--fg2); overflow-wrap: anywhere; }
+.fix { margin: 8px 0 0; padding: 8px 12px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }
+.fix b { font-weight: 500; margin-right: 4px; }
+.empty { margin: 0; padding: 12px 16px; background: var(--card);
+  border: 1px solid var(--line); border-radius: 12px; color: var(--fg2); }
+.day { margin: 24px 0 0; padding-bottom: 6px; font-size: 13px; font-weight: 500; color: var(--fg2); border-bottom: 1px solid var(--line); }
+.day:first-child { margin-top: 0; }
+.events li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.events time { font: 12px/22px var(--mono); color: var(--fg3); font-variant-numeric: tabular-nums; }
+.what { margin: 0; overflow-wrap: anywhere; }
+.events .why { font-size: 13px; }
+.rules { display: grid; gap: 12px; }
+.rules li { padding-left: 12px; border-left: 2px solid var(--line-strong); }
+.rules b { display: block; font-weight: 500; }
+.rules span { color: var(--fg2); font-size: 14px; }
+details.report { margin-top: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+details.report summary { cursor: pointer; padding: 12px 16px; font-weight: 500; }
+.md { padding: 0 16px 12px; font-size: 14px; overflow-x: auto; }
+.md h3 { margin: 16px 0 4px; font-size: 14px; font-weight: 500; }
+.md p, .md ul { margin: 4px 0; } .md ul { padding-left: 20px; } .md li { overflow-wrap: anywhere; }
+.md table { border-collapse: collapse; } .md th, .md td { padding: 4px 12px 4px 0; text-align: left; border-bottom: 1px solid var(--line); }
+.msg { margin: 24px 0 0; padding: 12px 16px; background: var(--card); border: 1px solid var(--accent-line); border-radius: 12px; }
+.msg.error { border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
+form.settings { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+fieldset { min-width: 0; margin: 0 0 24px; padding: 0; border: 0; }
+legend { padding: 0; font-weight: 500; }
+.hint { margin: 4px 0 0; font-size: 13px; color: var(--fg2); }
+.field { display: grid; gap: 4px; margin-top: 16px; }
+.field-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+label { font-weight: 500; }
+.src { font-size: 13px; color: var(--fg2); }
+.src.missing { color: var(--bad); }
+.check { font-size: 13px; font-weight: 400; color: var(--fg2); }
+input[type=text], input[type=password] { width: 100%; height: 40px; padding: 0 12px; font: inherit; font-size: 16px;
+  color: inherit; background: var(--raised); border: 1px solid var(--line-strong); border-radius: 8px; }
+button { height: 40px; padding: 0 20px; font: inherit; font-weight: 500; color: var(--on-accent); background: var(--accent);
+  border: 0; border-radius: 8px; cursor: pointer; transition: background-color .15s cubic-bezier(.22,1,.36,1); }
+button:hover { background: color-mix(in srgb, var(--accent) 86%, var(--fg)); }
+footer { margin: 48px 0 32px; font-size: 13px; color: var(--fg3); }
+@media (min-width: 560px) and (max-width: 959px) { .nodes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 720px) { .wrap { padding: 0 24px; } }
+@media (min-width: 960px) {
+  .flow { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; }
+  .stage:not(:last-child)::after { content: "\\2192"; left: auto; right: -16px; bottom: auto; top: 50%; transform: translate(50%, -50%); }
+  .cols { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
+}
 """
+
+SCRIPT = """// Downloads Keeper: every 30 s while the page is visible, fetch the live parts and swap each one that changed.
+(() => {
+  const refresh = () => {
+    if (document.hidden) return;
+    fetch("live", { cache: "no-store", credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((parts) => {
+        for (const [id, part] of Object.entries(parts || {})) {
+          const el = document.getElementById(id);
+          if (!el || el.dataset.h === part.h || el.contains(document.activeElement)) continue;
+          el.innerHTML = part.html;
+          el.dataset.h = part.h;
+        }
+      })
+      .catch(() => {});  // offline, signed out of Umbrel, or the app is restarting: the next refresh tries again
+  };
+  setInterval(refresh, 30000);
+  document.addEventListener("visibilitychange", refresh);
+})();
+"""
+
+ICON = ('<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 '
+        '0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'
+        '<path class="ac" d="M12 10v6m3-3-3 3-3-3"/></svg>')  # the app's icon: Lucide folder-down
+LIVE = ("live-status", "live-run", "live-flow", "live-needs", "live-activity")  # the parts /live sends again
+ACTIVITY = 60  # events shown
+
+
+def dot(tone: str) -> str:
+    return f'<span class="dot {tone}" aria-hidden="true"></span>'
+
+
+def crumbs(text: str) -> str:
+    """'Radarr > Wanted > Manual Import' with arrows, escaped."""
+    return esc(text).replace(" &gt; ", " › ")
+
+
+def status_line(s: Status | None) -> str:
+    if s is None:
+        return ""
+    detail = f'<span class="muted">{esc(s.detail)}</span>' if s.detail else ""
+    return f'<p class="st">{dot(s.tone)}<span>{esc(s.label)}</span>{detail}</p>'
+
+
+def node(name: str, role: str, status: Status | None, use: str, extra: str = "", cls: str = "") -> str:
+    return (f'<li class="{" ".join(["node", cls]).strip()}"><div class="node-h"><span class="name">{esc(name)}</span>'
+            f'<span class="role">{esc(role)}</span></div>{status_line(status)}<p class="use">{esc(use)}</p>{extra}</li>')
+
+
+def app_node(app: str, state: dict) -> str:
+    info = FLOW_APPS[app]
+    return node(info.name, info.role, app_status(app, state), info.use)
+
+
+def folders(rows: list[tuple[str, str]]) -> str:
+    return '<ul class="folders">' + "".join(
+        f'<li><span class="folder">{esc(path)}</span>{esc(what)}</li>' for path, what in rows) + "</ul>"
+
+
+def render_flow(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> str:
+    space = {k: v for k, v in _dict(state.get("space")).items() if isinstance(v, (int, float))}
+    old = state.get("old_files") if isinstance(state.get("old_files"), int) else 0
+    sizes = " · ".join(f"{name} {human(space[name])}" for name in ("Torrents", "Files") if name in space)
+    last = state.get("last_run")
+    ran = (Status(f"Ran {ago(last, now)}", "bad" if now - last > STALE else "good")
+           if isinstance(last, (int, float)) and last else Status("Not run yet", "off"))
+    keeper = node("Downloads Keeper", "This app", ran, f"Every {every()} it sorts what arrived in Downloads:", folders([
+        ("Torrents/Movies", "Movie torrents while they seed. Radarr imports from here."),
+        ("Torrents/TV", "TV torrents while they seed. Sonarr imports from here."),
+        ("Torrents/", "Every other Transmission torrent, left as it is."),
+        ("Files/", "pyLoad downloads that are not movies or shows, and leftovers."
+         + (f" {plural(old, 'item')} untouched for 90+ days." if old else "")),
+    ]) + (f'<p class="sizes">{esc(sizes)}</p>' if sizes else ""), "keeper")
+    media = node("Media", "Your library", None,
+                 "What Jellyfin plays. A movie that still seeds is a hardlink here, so it takes space once.", folders([
+                     ("Media/Movies", "Movies, one folder each, named for Jellyfin."),
+                     ("Media/TV", "Shows, with a folder for each season."),
+                 ]) + (f'<p class="sizes">Media {esc(human(space["Media"]))}</p>' if "Media" in space else ""))
+    stages = [
+        ("Comes in", [app_node("jellyseerr", state), app_node("transmission", state),
+                      node("Phone login", "Port 9092", phone_status(user),
+                           "Transmission for phone apps. Use it over Tailscale; set the login under Settings."),
+                      app_node("pyload", state), app_node("qbittorrent", state)]),
+        ("Sorted", [keeper]),
+        ("Filed", [app_node("radarr", state), app_node("sonarr", state), app_node("prowlarr", state),
+                   node("Recyclarr", "Quality profiles", recyclarr_status(keys),
+                        "Part of this app. Syncs TRaSH Guides profiles and naming into Radarr and Sonarr every "
+                        "night at 04:30.")]),
+        ("Watched", [media, app_node("jellyfin", state)]),
+    ]
+    return '<ol class="flow">' + "".join(
+        f'<li class="stage"><h3 class="stage-h">{esc(title)}</h3><ul class="nodes">{"".join(nodes)}</ul></li>'
+        for title, nodes in stages) + "</ol>"
+
+
+def render_needs(needs: list[Need]) -> str:
+    if not needs:
+        return (f'<p class="empty">{dot("good")}<span>Nothing needs you. Anything the keeper cannot sort on its own '
+                "shows up here, with where to fix it.</span></p>")
+    items = []
+    for n in needs:
+        meta = f'<span class="meta">{esc(n.meta)}</span>' if n.meta else ""
+        why = f'<p class="why">{esc(n.why)}</p>' if n.why else ""
+        go = ' <a href="#settings">Go to Settings</a>' if n.settings else ""
+        items.append(f'<li class="need {n.tone}"><div class="need-h">{dot(n.tone)}<h3>{esc(n.title)}</h3>{meta}</div>'
+                     f'{why}<p class="fix"><b>Fix:</b>{crumbs(n.fix)}{go}</p></li>')
+    return f'<ul class="needs">{"".join(items)}</ul>'
+
+
+def day(ts: float, now: float) -> str:
+    d, today = datetime.date.fromtimestamp(ts), datetime.date.fromtimestamp(now)
+    if d == today:
+        return "Today"
+    if d == today - datetime.timedelta(days=1):
+        return "Yesterday"
+    return f"{d:%a} {d.day} {d:%b}" + (f" {d.year}" if d.year != today.year else "")
+
+
+def render_activity(state: dict, now: float) -> str:
+    entries = events(state)[:ACTIVITY]
+    if not entries:
+        return f'<p class="empty">{dot("off")}<span>Nothing yet. Each torrent, download and repair shows up here.</span></p>'
+    out = []
+    for label, group in itertools.groupby(entries, key=lambda e: day(e[0], now)):
+        rows = []
+        for entry in group:
+            what, why = sentence(entry)
+            t = time.localtime(entry[0])
+            rows.append(f'<li><time datetime="{time.strftime("%Y-%m-%dT%H:%M", t)}">{time.strftime("%H:%M", t)}</time>'
+                        f'<div><p class="what">{esc(what)}</p>'
+                        + (f'<p class="why">{crumbs(why)}</p>' if why else "") + "</div></li>")
+        out.append(f'<h3 class="day">{esc(label)}</h3><ol class="events">{"".join(rows)}</ol>')
+    return "".join(out)
+
+
+def render_status(state: dict, needs: list[Need], now: float) -> str:
+    s = overall(state, needs, now)
+    detail = (f'<a class="detail" href="#needs">{esc(s.detail)}</a>' if needs and s.detail else
+              f'<span class="detail">{esc(s.detail)}</span>' if s.detail else "")
+    return f'<p class="overall">{dot(s.tone)}<span class="headline">{esc(s.label)}</span>{detail}</p>'
+
+
+def render_run(state: dict, now: float) -> str:
+    last = state.get("last_run")
+    ran = f"Last run {ago(last, now)}" if isinstance(last, (int, float)) and last else "Not run yet"
+    return f'<p class="run">{esc(ran)} · sorts every {esc(every())} · repairs settings every hour</p>'
+
+
+def every() -> str:
+    return "minute" if INTERVAL == 60 else f"{INTERVAL} seconds"
+
+
+def live_parts(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> dict[str, str]:
+    """The parts of the page that change while it is open, by element id: the page embeds them and /live sends
+    them again for app.js to swap in."""
+    needs = needs_you(state, now)
+    return dict(zip(LIVE, (render_status(state, needs, now), render_run(state, now),
+                           render_flow(state, keys, user, now), render_needs(needs), render_activity(state, now))))
+
+
+def live_json(parts: dict[str, str]) -> dict[str, dict[str, str]]:
+    return {pid: {"h": digest(html_), "html": html_} for pid, html_ in parts.items()}
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def render_rules() -> str:
+    rules = [
+        ("Unticks executables in new Transmission torrents",
+         ".exe, .msi, .bat, .scr and similar files never download: fake movie torrents carry malware in them."),
+        ("Files movies with Radarr and shows with Sonarr",
+         "As hardlinks into Media, so a torrent that still seeds takes no extra space. When Radarr or Sonarr has "
+         f"not taken a finished torrent within {plural(round(RADARR_GRACE / 60), 'minute')}, the keeper asks it to."),
+        (f"Seeds to {seeding()}",
+         "Then the torrent leaves Transmission. The library copy in Media stays."),
+        ("Never deletes a file Media has no copy of",
+         "A torrent's files go only when Media has a hardlink or an identical copy of each one. Otherwise they stay "
+         "in Torrents/ and show up under Needs you. Only empty folders are removed."),
+        ("Moves the rest into Files/",
+         "Anything at the top of Downloads that is not a movie or show, once nothing in it changed for 30 minutes."),
+        ("Leaves some things alone",
+         "qBittorrent's torrents, and whatever Radarr or Sonarr fetched themselves, such as Jellyseerr requests."),
+        ("Repairs settings every hour",
+         "Download folders, Transmission's seeding ratio, Radarr's and Sonarr's root folders and download clients. "
+         "Umbrel's media set-up can reset them when an app is reinstalled."),
+        ("Writes Keeper report.md into Downloads every hour",
+         "The same summary as this page, for when you browse Downloads in the Files app."),
+    ]
+    return '<ul class="rules">' + "".join(f"<li><b>{esc(rule)}</b><span>{esc(why)}</span></li>"
+                                         for rule, why in rules) + "</ul>"
+
+
+def render_settings(keys: dict[str, tuple[str, str]], saved: dict[str, str], user: str) -> str:
+    fields = []
+    for app, name in APPS.items():
+        if keys[app][0]:
+            source = f'<span class="src">{esc(keys[app][1])}</span>'
+        elif app in OPTIONAL:
+            source = '<span class="src">not set (optional)</span>'
+        else:
+            source = '<span class="src missing">missing</span>'
+        hint = ("Leave empty to keep the saved key" if app in saved else
+                "Leave empty to keep it" if keys[app][0] else "Paste the API key")
+        forget = (f'<label class="check"><input type="checkbox" name="forget" value="{app}"> Forget the saved key'
+                  "</label>" if app in saved else "")
+        fields.append(f'<div class="field"><div class="field-h"><label for="{app}">{esc(name)}</label>{source}{forget}'
+                      f'</div><input id="{app}" name="{app}" type="password" autocomplete="off" '
+                      f'placeholder="{esc(hint)}"></div>')
+    login = (f"Phone apps sign in to Transmission on port 9092 as <b>{esc(user)}</b>." if user else
+             "No login yet: port 9092 refuses everyone until you set one.")
+    return f"""<form class="settings" method="post" action="settings">
+<fieldset><legend>API keys</legend>
+<p class="hint">Radarr, Sonarr and Prowlarr keys are read from those apps when this app starts. Fill in a key only if
+it is missing or wrong: a key saved here wins over a found one and is used within a minute. Jellyfin's key is in
+Jellyfin under Dashboard › API Keys. Keys are never shown.</p>
+{"".join(fields)}
+</fieldset>
+<fieldset><legend>Transmission from your phone</legend>
+<p class="hint">{login} Address: your Umbrel's Tailscale name, port 9092, RPC path /transmission/rpc. Port 9092 is
+plain HTTP: the login and your downloads cross the network unencrypted. Use it over Tailscale, which encrypts it, and
+never forward the port to the internet. Enter a new password to change the login.</p>
+<div class="field"><label for="remote_user">Username</label>
+<input id="remote_user" name="remote_user" type="text" autocomplete="username" value="{esc(user)}"></div>
+<div class="field"><label for="remote_password">Password</label>
+<input id="remote_password" name="remote_password" type="password" autocomplete="new-password"
+aria-describedby="password-rule"><p class="hint" id="password-rule">{MIN_PASSWORD} to {MAX_PASSWORD} bytes: a letter
+or digit is one byte, an accented letter or emoji 2 to 4.</p></div>
+</fieldset>
+<button type="submit">Save</button>
+</form>"""
 
 
 def page(state: dict, report: str, keys: dict[str, tuple[str, str]], saved: dict[str, str], user: str,
          now: float, version: str, notice: str = "", errors: list[str] | None = None) -> str:
-    problems = [f"{step}: {text}" for step, text in (state.get("problems") or {}).items()]
-    def source(app: str) -> str:
-        if keys[app][0]:
-            return esc(keys[app][1])
-        return '<span class="muted">not set (optional)</span>' if app in OPTIONAL else "<span class=problem>missing</span>"
+    parts = live_parts(state, keys, user, now)
 
-    rows = "".join(f"<tr><td>{esc(name)}</td><td>{source(app)}</td></tr>" for app, name in APPS.items())
-    fields = []
-    for app, name in APPS.items():
-        hint = f"Leave empty to use the key {keys[app][1]}" if keys[app][0] and app not in saved else "API key"
-        forget = (f'<label class="check"><input type="checkbox" name="forget" value="{app}"> forget the saved key'
-                  f"</label>" if app in saved else "")
-        fields.append(f'<label for="{app}">{esc(name)}</label>{forget}'
-                      f'<input id="{app}" name="{app}" type="password" autocomplete="off" placeholder="{esc(hint)}">')
-    login = (f"Phone apps sign in to Transmission on port 9092 as <b>{esc(user)}</b>." if user else
-             "<span class=problem>No login yet: port 9092 refuses everyone until you set one.</span>")
-    message = "".join(f'<div class="card notice"><p class=problem>{esc(e)}</p></div>' for e in errors or [])
+    def live(pid: str, attrs: str = "") -> str:
+        return f'<div id="{pid}" data-h="{digest(parts[pid])}"{attrs}>{parts[pid]}</div>'
+
+    message = "".join(f'<p class="msg error" role="alert">{esc(e)}</p>' for e in errors or [])
     if notice:
-        message += f'<div class="card notice"><p>{esc(notice)}</p></div>'
+        message += f'<p class="msg" role="status">{esc(notice)}</p>'
+    report_html = markdown(report) if report.strip() else "<p>No report yet. It is written every hour.</p>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Downloads Keeper</title><style>{CSS}</style></head>
-<body><main>
-<h1>Downloads Keeper</h1>
-<p class="muted">Version {esc(version)}. Last run {esc(ago(state.get("last_run"), now))}.</p>
+<title>Downloads Keeper</title><style>{CSS}</style><script src="app.js" defer></script></head>
+<body>
+<header class="top"><div class="wrap">
+<div class="title"><h1>{ICON}Downloads Keeper</h1><span class="version">{esc(version)}</span></div>
+<p class="lede">Keeps your Downloads sorted and hands movies and shows to Radarr and Sonarr, so they land in Jellyfin.</p>
+<div class="state">{live("live-status", ' aria-live="polite"')}{live("live-run")}</div>
+</div></header>
+<main class="wrap">
 {message}
-<h2>Status</h2>
-<div class="card">{"".join(f"<p class=problem>{esc(p)}</p>" for p in problems) or "<p>No problems.</p>"}
-<table><thead><tr><th>App</th><th>API key</th></tr></thead><tbody>{rows}</tbody></table>
-<p>{login}</p></div>
-<h2>Keeper report</h2>
-<div class="card">{markdown(report) if report.strip() else "<p>No report yet. It is written every hour.</p>"}</div>
-<h2>Settings</h2>
-<form class="card" method="post" action="settings">
-<p class="muted">Radarr, Sonarr and Prowlarr keys are read from those apps when this app starts.
-Fill in a key only if it is missing or wrong. Saved keys are used from the next run, within a minute.</p>
-{"".join(fields)}
-<h3>Transmission from your phone</h3>
-<p class="muted">Port 9092, RPC path /transmission/rpc. Enter a new password to change the login.
-Port 9092 is plain HTTP: the login and your downloads cross the network unencrypted. Use it over Tailscale,
-which encrypts it, and never forward the port to the internet.</p>
-<label for="remote_user">Username</label>
-<input id="remote_user" name="remote_user" type="text" autocomplete="username" value="{esc(user)}">
-<label for="remote_password">Password</label>
-<input id="remote_password" name="remote_password" type="password" autocomplete="new-password">
-<div><button type="submit">Save</button></div>
-</form>
+<section aria-labelledby="flow-h"><h2 id="flow-h">How it connects</h2>
+<p class="sub">Where downloads come from, where the keeper sends them, and whether each app answers. Checked every
+{esc(every())}.</p>
+{live("live-flow")}</section>
+<div class="cols">
+<section id="needs" aria-labelledby="needs-h"><h2 id="needs-h">Needs you</h2>
+<p class="sub">What the keeper could not do on its own.</p>
+{live("live-needs")}</section>
+<section aria-labelledby="activity-h"><h2 id="activity-h">Recent activity</h2>
+<p class="sub">What it did and why, newest first.</p>
+{live("live-activity")}</section>
+<section aria-labelledby="rules-h"><h2 id="rules-h">What it does</h2>
+<p class="sub">The rules behind everything above.</p>
+{render_rules()}
+<details class="report"><summary>Keeper report, as written to Downloads</summary><div class="md">{report_html}</div>
+</details></section>
+<section id="settings" aria-labelledby="settings-h"><h2 id="settings-h">Settings</h2>
+<p class="sub">Saved here, in the app's own data folder.</p>
+{render_settings(keys, saved, user)}</section>
+</div>
+<footer>Downloads Keeper {esc(version)} · <a href="https://github.com/kshanxs/downloads-keeper">Source and help</a></footer>
 </main></body></html>
 """
 
@@ -713,31 +1032,44 @@ def version() -> str:
         return "dev"
 
 
+CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; "
+       "frame-ancestors 'self'; base-uri 'none'")
+
+
 class Handler(BaseHTTPRequestHandler):
+    def inputs(self) -> tuple[dict, dict[str, str], dict[str, tuple[str, str]], str, float]:
+        saved = saved_keys()
+        return read_json(STATE_FILE), saved, api_keys(saved), login_user(), time.time()
+
     def render(self, status: int = 200, notice: str = "", errors: list[str] | None = None) -> None:
         try:
             report = REPORT_FILE.read_text()
         except OSError:
             report = ""
-        saved = saved_keys()
-        body = page(read_json(STATE_FILE), report, api_keys(saved), saved, login_user(), time.time(), version(),
-                    notice, errors).encode()
-        self.send(status, body)
+        state, saved, keys, user, now = self.inputs()
+        self.send(status, page(state, report, keys, saved, user, now, version(), notice, errors).encode())
 
-    def send(self, status: int, body: bytes = b"", location: str = "") -> None:
+    def send(self, status: int, body: bytes = b"", location: str = "",
+             content_type: str = "text/html; charset=utf-8") -> None:
         self.send_response(status)
         if location:
             self.send_header("Location", location)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", CSP)
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self) -> None:
         path, _, query = self.path.partition("?")
+        if path == "/app.js":
+            return self.send(200, SCRIPT.encode(), content_type="text/javascript; charset=utf-8")
+        if path == "/live":
+            state, _, keys, user, now = self.inputs()
+            body = json.dumps(live_json(live_parts(state, keys, user, now))).encode()
+            return self.send(200, body, content_type="application/json")
         if path != "/":
             return self.send(404, b"Not found")
         self.render(notice="Saved." if query == "saved=1" else "")

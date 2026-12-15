@@ -106,6 +106,9 @@ class Origin(unittest.TestCase):
         self.assertTrue(web.same_origin({}))
 
 
+def look(kind: str, **facts) -> dict:
+    return {"text": "the keeper's own words", "kind": kind, "ts": 1000, **facts}
+
 class Page(unittest.TestCase):
     REPORT = "# Downloads keeper report\n\nUpdated now.\n\n## Space\n\n| Folder | Size |\n|---|---|\n| Media | 1 GB |\n\n" \
              "## Recent activity\n\n- sorted: <script>x</script>\n"
@@ -132,11 +135,42 @@ class Page(unittest.TestCase):
 
     def test_missing_key_and_login_are_called_out(self):
         out = web.page({}, "", web.api_keys({}, {}), {}, "", 0, "1.0.0")
-        self.assertIn("<td>Radarr</td><td><span class=problem>missing</span>", out)
-        self.assertIn('<td>Jellyfin</td><td><span class="muted">not set (optional)</span>', out)
+        self.assertIn('<label for="radarr">Radarr</label><span class="src missing">missing</span>', out)
+        self.assertIn('<label for="jellyfin">Jellyfin</label><span class="src">not set (optional)</span>', out)
         self.assertIn("port 9092 refuses everyone", out)
         self.assertIn("No report yet", out)
 
+
+    STATE = {"last_run": 1000, "apps": {"radarr": {"state": "ok"}, "sonarr": {"state": "down", "detail": "Connection refused"},
+                                        "qbittorrent": {"state": "absent"}},
+             "needs_look": {"h": look("unmatched", name="Dune.2021", source="torrent", app="Radarr",
+                                      detail="has a year but no movie matched")},
+             "events": [[1000, "movie torrent: Dune.2021 -> Dune (2021)",
+                         {"kind": "movie_added", "name": "Dune.2021", "titles": ["Dune (2021)"]}],
+                        [900, "sorted: <script>x</script> - imported by Radarr"]],
+             "space": {"Media": 3 * 1024**4, "Torrents": 2 * 1024**3}}
+
+    def test_the_page_says_what_happened_what_needs_the_owner_and_how_apps_connect(self):
+        keys = web.api_keys({}, {"FOUND_RADARR_KEY": KEY})
+        out = web.page(self.STATE, "", keys, {}, "", 1060, "1.1.0")
+        self.assertIn('<span class="headline">Sonarr is unreachable</span><a class="detail" href="#needs">2 things need you</a>',
+                      out)
+        self.assertIn("Recognised Dune.2021 as Dune (2021) and handed it to Radarr", out)
+        self.assertIn("Fix:</b>Pick the title in Radarr › Wanted › Manual Import.", out)
+        self.assertIn("<span>Unreachable</span><span class=\"muted\">Connection refused</span>", out)
+        self.assertIn("Not installed", out)
+        self.assertIn("Media 3.0 TB", out)
+        self.assertIn("Sorted: &lt;script&gt;x&lt;/script&gt; - imported by Radarr", out)  # an old event, escaped
+        self.assertNotIn(KEY, out)
+        for part, html_ in web.live_parts(self.STATE, keys, "", 1060).items():  # app.js swaps these in
+            self.assertIn(f'<div id="{part}" data-h="{web.digest(html_)}"', out)
+
+    def test_activity_is_grouped_by_day(self):
+        now = time.mktime((2026, 12, 15, 12, 0, 0, 0, 0, -1))
+        state = {"events": [[now - 60, "a"], [now - 86400, "b"], [now - 3 * 86400, "c"]]}
+        out = web.render_activity(state, now)
+        days = [line.split("</h3>")[0] for line in out.split('<h3 class="day">')[1:]]
+        self.assertEqual(days, ["Today", "Yesterday", "Sat 12 Dec"])
 
 class Files(DataDir):
     def test_setup_makes_empty_login_and_default_recyclarr_config_once(self):
@@ -232,6 +266,32 @@ class Server(DataDir):
         self.assertNotIn("Planted", body)
         self.assertNotIn(KEY, body)
 
+
+    def get(self, path: str):
+        with urllib.request.urlopen(self.url + path) as r:
+            return r.headers, r.read().decode()
+
+    def test_live_parts_for_app_js(self):
+        web.KEYS_FILE.write_text(json.dumps({"jellyfin": KEY}))
+        headers, body = self.get("/live")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        parts = json.loads(body)
+        self.assertEqual(set(parts), set(web.LIVE))
+        for part in parts.values():
+            self.assertEqual(part["h"], web.digest(part["html"]))
+        self.assertNotIn(KEY, body)
+        _, page = self.get("/")
+        self.assertNotIn(KEY, page)
+
+    def test_the_script_is_the_only_one_the_page_may_run(self):
+        headers, body = self.get("/app.js")
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        self.assertIn('fetch("live"', body)
+        csp = dict(d.strip().split(" ", 1) for d in headers["Content-Security-Policy"].split(";"))
+        self.assertEqual((csp["script-src"], csp["connect-src"], csp["default-src"]), ("'self'", "'self'", "'none'"))
+        _, page = self.get("/")
+        self.assertIn('<script src="app.js" defer></script>', page)
+        self.assertEqual(page.count("<script"), 1)
 
 class ReportInDownloads(DataDir):
     def test_a_symlink_there_is_replaced_never_followed(self):
@@ -436,12 +496,9 @@ class Sentences(unittest.TestCase):
         self.assertEqual(web.events({"events": None}), [])
 
     def test_the_words_use_the_keepers_own_limits(self):
-        self.assertEqual((web.SEED_RATIO, web.SEED_MINUTES, web.RADARR_GRACE, web.IMPORT_NOTE),
-                         (keeper.RATIO, keeper.SEED_MINUTES, keeper.RADARR_GRACE, keeper.IMPORT_NOTE))
+        self.assertEqual((web.SEED_RATIO, web.SEED_MINUTES, web.RADARR_GRACE, web.IMPORT_NOTE, web.INTERVAL),
+                         (keeper.RATIO, keeper.SEED_MINUTES, keeper.RADARR_GRACE, keeper.IMPORT_NOTE, keeper.INTERVAL))
 
-
-def look(kind: str, **facts) -> dict:
-    return {"text": "the keeper's own words", "kind": kind, "ts": 1000, **facts}
 
 
 class AppStates(unittest.TestCase):
