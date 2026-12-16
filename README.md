@@ -82,28 +82,66 @@ back), and with a Jellyfin key it warns when a Jellyfin library points at all of
 
 ## The app's page
 
-Open Downloads Keeper on Umbrel to see, from the top:
+Open Downloads Keeper on Umbrel. The header says what it does, when it last ran, and one overall state:
+all good, how many things need you, or the worst problem by name. Below it are four tabs, each about one
+screen long:
 
-- what it is, when it last ran, and one overall state: all good, how many things need you, or the
-  worst problem by name (an app that does not answer, a missing key),
-- how it connects: where downloads come in (Jellyseerr, Transmission, pyLoad, qBittorrent, the phone
-  login), the keeper's folders, Radarr, Sonarr, Prowlarr and Recyclarr, then Media and Jellyfin. Each
-  app shows whether it answered the last check (every minute) and what the keeper uses it for,
-- needs you: what it could not sort, files left in Torrents after seeding, an app that is down or
-  has no key, each with why and where to fix it,
-- recent activity in plain sentences, grouped by day, each with the reason,
-- the rules it follows, and the latest Keeper report,
-- settings: API keys and the Transmission login for phone apps.
+- **Overview**: Needs you (what it could not sort, files left in Torrents after seeding, an app that is
+  down or has no key), one line each with where it came from. A tap shows why and where to fix it; what
+  stops the keeper is open from the start. Beside it, every app as a small tile with whether it answered
+  the last check (every minute), and the five latest events.
+- **Activity**: what it did, one line each, grouped by day. A tap shows the reason.
+- **How it works**: how Jellyseerr, Transmission, pyLoad, qBittorrent, the phone login, the keeper's
+  folders, Radarr, Sonarr, Prowlarr, Recyclarr, Media and Jellyfin connect, what the keeper uses each
+  for, the rules it follows, and the latest Keeper report.
+- **Settings**: API keys and the Transmission login for phone apps.
 
-The status refreshes every 30 seconds while the page is open, and follows the light or dark setting of
-the device. On a phone, Needs you comes right after the header, and How it connects is a short list:
-one line per app with whether it answers, and a tap shows what the keeper uses it for.
+The tabs are plain links (`#activity`, `#settings`), so a tab can be bookmarked. The status refreshes every
+30 seconds while the page is open, and follows the light or dark setting of the device.
 
 **API keys.** Radarr, Sonarr and Prowlarr keys are read from those apps' own settings
 (`config.xml`) when Downloads Keeper starts, so there is nothing to copy. Restart Downloads Keeper after
 reinstalling one of them. Prowlarr and Jellyfin are optional. Jellyfin's key (Jellyfin → Dashboard →
 API Keys) is entered on the page, like any key that could not be found. A key saved on the page wins
 over a found one.
+
+## The keeper command, for you and for agents
+
+`keeper` reads what the page shows and can do what the page cannot: run now, retry or dismiss an entry
+under Needs you, and save a key. Every answer has a `--json` form, and `keeper mcp` serves the same
+commands as MCP tools, so an agent can find and fix problems on its own.
+
+```sh
+keeper status            # the overall state, what needs you (with ids), and each app
+keeper needs             # each entry: why, where to fix it, what keeper can do, and a hint for an agent
+keeper events -n 50      # what it did and why
+keeper show 'look:<id>'  # the keeper's raw record behind an entry
+keeper run               # run now, and wait for it
+keeper retry 'look:<id>' # forget what the keeper decided, so this run sorts it again (after fixing the cause)
+keeper dismiss '<id>'    # take an entry off Needs you once it is sorted by hand
+keeper set-key sonarr    # save an API key read from stdin, as Settings does
+keeper mcp               # MCP over stdio: every command above but set-key, which keeps keys out of transcripts
+```
+
+It runs in the app's container (`docker exec <container> keeper status`), and on the host without Docker:
+the app copies the command into its data folder on every start, so it always matches the running
+version. On Umbrel, as the `umbrel` user:
+
+```sh
+python3 ~/umbrel/app-data/kshan-downloads-keeper/data/cli/keeper status
+```
+
+An MCP client on another machine starts it over ssh:
+
+```json
+{"command": "ssh", "args": ["umbrel@umbrel.local", "python3",
+  "~/umbrel/app-data/kshan-downloads-keeper/data/cli/keeper", "mcp"]}
+```
+
+The command only reads `state.json`. Run, retry and dismiss are requests it leaves in `requests/`; the
+keeper loop wakes at once, carries them out first in its next run and answers, so the loop stays the
+only writer of its state. Files are never touched: a retried download that was moved into Files/ has to
+go back to the top of Downloads by hand first.
 
 ## Transmission from your phone
 
@@ -150,6 +188,8 @@ Everything lives in the app's data folder (`~/umbrel/app-data/kshan-downloads-ke
 | `api-keys.json` | keys saved on the page |
 | `transmission-remote/htpasswd` | the phone login for port 9092 (SHA-256 crypt) |
 | `recyclarr/` | Recyclarr's config, secrets and cache |
+| `requests/` | what the `keeper` command asked, and the keeper's answers |
+| `cli/` | the `keeper` command for the host, copied on every start |
 
 ## Settings for advanced use
 
@@ -167,7 +207,7 @@ python3 -m unittest -v
 python3 demo.py          # the page with made-up state on http://127.0.0.1:8765/ (--calm: nothing to do)
 ```
 
-`keeper.py` is the sorting loop, `web.py` the page and settings. The keeper records each event with a
+`keeper.py` is the sorting loop, `web.py` the page and settings, `cli.py` the `keeper` command. The keeper records each event with a
 kind and its facts in `state.json`; `web.sentence` turns them into the page's sentences. Releases: bump `VERSION`, add a
 `## x.y.z` section to `CHANGELOG.md` and push to `main`. The workflow tests, builds the image for amd64
 and arm64, pushes it to `ghcr.io/kshanxs/downloads-keeper`, tags the release, and the store's hourly

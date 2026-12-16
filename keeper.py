@@ -37,6 +37,10 @@ under Needs a look is dropped once what it is about is gone: its torrent left Tr
 left the place it was left in (prune_needs).
 
 API keys are looked up again on every tick (web.api_keys), so a key saved on the page works at once.
+
+The `keeper` command (cli.py) reads state.json and asks this loop for the rest (run now, dismiss or retry an entry
+under Needs a look) through web.REQUESTS, so the loop stays the only writer of state.json. It wakes the loop at
+once. On every start the loop copies that command into the data folder (install_cli), for a shell on the host.
 """
 
 from __future__ import annotations
@@ -1337,6 +1341,96 @@ def check_apps(state: State) -> None:
         state.data["apps"] = dict(found)
 
 
+# ----------------------------------------------------------------------------- what the keeper command asks
+
+CLI_FILES = {"keeper": "cli.py", "web.py": "web.py", "VERSION": "VERSION"}  # name in web.CLI_DIR -> file here
+
+
+def install_cli() -> None:
+    """Copies the `keeper` command into the data folder, which the host keeps (Umbrel: app-data/<app id>/data), so
+    a shell on the host runs the version that matches this app: python3 <data folder>/cli/keeper status."""
+    here = Path(__file__).parent
+    web.CLI_DIR.mkdir(parents=True, exist_ok=True)
+    for name, src in CLI_FILES.items():
+        web.atomic_write(web.CLI_DIR / name, (here / src).read_text(), 0o755 if name == "keeper" else 0o644)
+
+
+def request_waiting() -> bool:
+    return any(not p.name.startswith(".") for p in web.REQUESTS.glob("*.json"))
+
+
+def wait(secs: float) -> None:
+    """Sleeps until the next run is due, or until the `keeper` command asks for something."""
+    end = time.time() + secs
+    while time.time() < end and not request_waiting():
+        time.sleep(min(1, max(0, end - time.time())))
+
+
+def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
+    """One request: run (this run is it), or dismiss or retry the Needs you entry `need` (its web.Need key)."""
+    if action == "run":
+        return True, "ran"
+    if action not in ("dismiss", "retry"):
+        return False, f"unknown action {action!r}"
+    kind, _, key = need.partition(":")
+    looks, kept = state.data["needs_look"], state.data["kept"]
+    if kind == "kept" and key in kept:
+        if action == "retry":
+            return False, "nothing to retry: its files wait in Torrents/ until you sort them, then dismiss it"
+        name = str(_get(kept.pop(key), "name") or key)
+        state.event(f"dismissed from the keeper command: {name}", "cli", name=name, how=action)
+        return True, f"dismissed {name}; its files stay where they are"
+    if kind != "look" or key not in looks:
+        if need in ("errors", "radarr", "sonarr", "transmission") or kind == "":
+            return False, (f"{need!r} is not something to {action}: `keeper run` tries every step again now, and an "
+                           "app's entry clears once the app answers")
+        return False, f"no entry {need!r} under Needs you (`keeper needs` lists them)"
+    look = looks[key]
+    name = str(_get(look, "name") or key)
+    done = "it stays sorted by hand"
+    if action == "retry":
+        source, subject = need_subject(key, look)
+        if source == "torrent":
+            state.data["torrents"].pop(subject, None)
+            done = "this run sorts the torrent again from the start"
+        elif source == "loose":
+            state.data["pyload"].pop(subject, None)
+            where = str(_get(look, "path") or "")
+            done = (f"it is in {where} now: move it back to the top of Downloads to have it imported again" if where
+                    else "this run imports it again once nothing in it changed for 30 minutes")
+        else:
+            return False, "an entry from an older version cannot be retried: dismiss it instead"
+    state.unflag(key)
+    state.event(f"{action} from the keeper command: {name}", "cli", name=name, how=action)
+    return True, f"{'dismissed' if action == 'dismiss' else 'retrying'} {name}: {done}"
+
+
+def _get(value, field: str):
+    return value.get(field) if isinstance(value, dict) else None
+
+
+def apply_requests(state: State) -> None:
+    """Does what the `keeper` command asked, oldest first, and leaves each answer as <id>.out for it to read."""
+    if not web.REQUESTS.is_dir():
+        return
+    for p in sorted(web.REQUESTS.glob("*.json")):
+        if p.name.startswith("."):
+            continue
+        try:
+            req = json.loads(p.read_text())
+            ok, message = do_request(state, str(req.get("action")), str(req.get("id") or ""))
+        except (OSError, ValueError, AttributeError) as e:
+            ok, message = False, f"unreadable request: {e}"
+        web.atomic_write(web.REQUESTS / f"{p.stem}.out", json.dumps({"ok": ok, "message": message}), 0o600)
+        p.unlink(missing_ok=True)
+    for p in web.REQUESTS.glob("*.out"):  # answers nobody read: the command was stopped while it waited
+        try:
+            if p.stat().st_mtime < time.time() - 86400:
+                p.unlink()
+        except OSError:
+            pass
+
+
 # ----------------------------------------------------------------------------- main loop
 
 SETTINGS_STEP = "Checking app settings"
@@ -1350,7 +1444,8 @@ def tick(state: State, hourly=()) -> None:
     KEYS.update({app: key for app, (key, _) in web.api_keys().items()})
     web.write_recyclarr_secrets(KEYS)
     problems = state.data["problems"]  # step -> its latest failure; a step that runs fine clears its entry
-    steps = [("Creating Media/Movies and Media/TV", make_library_roots),  # with or without a Radarr key
+    steps = [("Doing what the keeper command asked", apply_requests),  # before the steps, so a retry runs now
+             ("Creating Media/Movies and Media/TV", make_library_roots),  # with or without a Radarr key
              ("Checking the apps", check_apps)]  # the page shows which apps answer, also without a Radarr key
     keyed = [("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),
              ("Tidying Downloads", tidy)]
@@ -1379,6 +1474,10 @@ def tick(state: State, hourly=()) -> None:
 
 def main() -> None:
     web.setup()
+    try:
+        install_cli()
+    except OSError as e:  # the page and the loop work without it
+        log(f"could not copy the keeper command into {web.CLI_DIR}: {e}")
     state = State(web.STATE_FILE)
     web.serve()
     log(f"downloads keeper started (every {INTERVAL}s{', DRY RUN' if DRY_RUN else ''}), page on port {web.PORT}")
@@ -1393,7 +1492,7 @@ def main() -> None:
                     due[label] = time.time() + 3600  # a failed settings check (apps still starting) runs next tick
         if once:
             return
-        time.sleep(INTERVAL)
+        wait(INTERVAL)
 
 
 if __name__ == "__main__":

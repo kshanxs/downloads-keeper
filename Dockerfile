@@ -11,7 +11,8 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=9097
 
 WORKDIR /app
-COPY keeper.py web.py recyclarr.yml VERSION ./
+COPY keeper.py web.py cli.py recyclarr.yml VERSION ./
+RUN chmod 755 cli.py && ln -s /app/cli.py /usr/local/bin/keeper  # `keeper status` inside the container
 
 USER 1000:1000
 EXPOSE 9097

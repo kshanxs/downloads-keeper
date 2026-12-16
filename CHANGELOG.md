@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.5
+
+- **A page you do not have to scroll.** Four tabs: Overview, Activity, How it works and Settings, each
+  about one screen. The Overview puts Needs you beside a tile per app and the five latest events. Each
+  thing that needs you is one line until you tap it, except what stops the keeper, which is open. Each
+  activity line keeps its reason one tap away. The tabs work without a script and can be bookmarked.
+- **The keeper command, for you and for agents.** `keeper status`, `needs`, `events`, `show`, `report`,
+  `run`, `retry`, `dismiss` and `set-key`, each with `--json`. `keeper mcp` serves them as MCP tools. Each
+  entry under Needs you has an id, what the command can do about it and a hint for an agent. It runs in the
+  container, and on the host from the app's data folder, where the app copies it on every start.
+- **Run, retry and dismiss go through the keeper loop.** The command leaves a request and the loop
+  wakes at once, does it first in its next run and answers, so only the loop writes its state. Retry makes the
+  keeper forget a torrent or download so it is sorted again from the start; dismiss takes an entry off
+  Needs you. The activity list records both.
+
 ## 1.0.4
 
 - **A page that explains itself.** It says what the app does, shows how Jellyseerr, Transmission,

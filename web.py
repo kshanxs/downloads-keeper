@@ -10,7 +10,11 @@ On Umbrel the app proxy puts this page behind the Umbrel login. Files in DATA_DI
   recyclarr/recyclarr.yml       Recyclarr's config: the default once, then yours to edit
   recyclarr/secrets.yml         the Radarr and Sonarr keys for that config, kept current by the keeper
 
-The page writes only api-keys.json and the htpasswd file; the keeper loop writes the rest.
+  requests/                     what the `keeper` command (cli.py) asks the loop to do, and its answers
+  cli/                          that command, copied here on every start so the host can run it (see cli.py)
+
+The page writes only api-keys.json and the htpasswd file, the `keeper` command only requests/ (and api-keys.json
+with `keeper set-key`); the keeper loop writes the rest.
 """
 
 from __future__ import annotations
@@ -41,6 +45,8 @@ HTPASSWD = DATA / "transmission-remote" / "htpasswd"
 RECYCLARR = DATA / "recyclarr"
 DEFAULT_RECYCLARR = Path(__file__).with_name("recyclarr.yml")
 VERSION_FILE = Path(__file__).with_name("VERSION")
+REQUESTS = DATA / "requests"  # <id>.json from cli.py, <id>.out back from the loop (keeper.apply_requests)
+CLI_DIR = DATA / "cli"
 
 APPS = {"radarr": "Radarr", "sonarr": "Sonarr", "prowlarr": "Prowlarr", "jellyfin": "Jellyfin"}
 OPTIONAL = {"prowlarr", "jellyfin"}  # only for the hourly checks: an indexer proxy, a library on all of Downloads
@@ -164,6 +170,15 @@ def login_user() -> str:
 
 def set_login(user: str, password: str) -> None:
     atomic_write(HTPASSWD, f"{user}:{sha256_crypt(password)}\n", 0o644)  # nginx's worker user reads it
+
+
+def ask(action: str, need: str = "") -> str:
+    """Leaves a request for the keeper loop, the only writer of state.json, and returns its id. The loop does it
+    within a second and writes REQUESTS/<id>.out (keeper.apply_requests)."""
+    REQUESTS.mkdir(parents=True, exist_ok=True)
+    rid = f"{time.time_ns()}-{secrets.token_hex(4)}"
+    atomic_write(REQUESTS / f"{rid}.json", json.dumps({"action": action, "id": need}), 0o600)
+    return rid
 
 
 # ----------------------------------------------------------------------------- settings form
@@ -385,6 +400,8 @@ SENTENCES = {  # an event's kind (State.event) -> its data as (what happened, wh
         "A Jellyfin library points at all of Downloads",
         "Point it at Media/Movies or Media/TV in Jellyfin > Dashboard > Libraries."),
     "check_failed": lambda d: (f"Could not reach {d['app']} for the hourly check", str(d.get("error") or "")),
+    "cli": lambda d: ({"dismiss": f"Took {d['name']} off Needs you", "retry": f"Trying {d['name']} again from the start"
+                      }[d["how"]], "Asked from the keeper command, by you or an agent you let in."),
     "state_reset": lambda d: (f"Set an unreadable state.json aside as {d['bad']} and started fresh",
                               "Its record of what it already handled starts over. Your files are untouched."),
 }
@@ -459,6 +476,7 @@ class Need(NamedTuple):
     tone: str = "warn"  # bad: the keeper cannot do its job until it is fixed
     meta: str = ""  # where it came from and since when
     settings: bool = False  # the fix is under Settings on this page
+    key: str = ""  # its id for the `keeper` command: look:<entry>, kept:<hash>, an app, errors or jellyfin-library
 
 
 def _dict(value) -> dict:
@@ -475,12 +493,13 @@ def app_status(app: str, state: dict) -> Status:
 
 def recyclarr_status(keys: dict[str, tuple[str, str]]) -> Status:
     if keys["radarr"][0] and keys["sonarr"][0]:
-        return Status("Has the Radarr and Sonarr keys", "good")
-    return Status("Waiting for the Radarr and Sonarr keys", "warn")
+        return Status("Has its keys", "good", "The Radarr and Sonarr keys, kept current by the keeper.")
+    return Status("Waiting for keys", "warn", "It needs the Radarr and Sonarr keys.")
 
 
 def phone_status(user: str) -> Status:
-    return Status(f"Login set for {user}", "good") if user else Status("No login yet: port 9092 refuses everyone", "off")
+    return Status(f"Login set for {user}", "good") if user else \
+        Status("No login yet", "off", "Port 9092 refuses everyone until you set one under Settings.")
 
 
 def app_needs(state: dict) -> dict[str, Need]:
@@ -542,11 +561,11 @@ def needs_you(state: dict, now: float, exists=os.path.lexists) -> list[Need]:
             f"In Umbrel's Files app, open Downloads/{short(kept['path'])}, keep what you need and delete the rest.",
             meta=f"Left in Torrents · {ago(kept.get('ts'), now)}")
     if state.get("jellyfin_all_downloads"):
-        needs["jellyfin library"] = Need(
+        needs["jellyfin-library"] = Need(
             "A Jellyfin library points at all of Downloads",
             "Jellyfin then also lists torrents that still seed and everything in Files/.",
             "In Jellyfin > Dashboard > Libraries, point it at Media/Movies or Media/TV.")
-    return sorted(needs.values(), key=lambda n: n.tone != "bad")
+    return sorted((n._replace(key=k) for k, n in needs.items()), key=lambda n: n.tone != "bad")
 
 
 def overall(state: dict, needs: list[Need], now: float) -> Status:
@@ -644,15 +663,15 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system
 a { color: var(--accent); text-underline-offset: 2px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
-.top { background: var(--card); border-bottom: 1px solid var(--line); padding: 28px 0 24px; }
+.top { background: var(--card); padding: 16px 0 12px; }
 .title { display: flex; align-items: center; gap: 12px; }
-h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 24px; font-weight: 500; line-height: 1.2; }
+h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 20px; font-weight: 500; line-height: 1.2; }
 h1 .ac { stroke: var(--accent); }
 .version { margin-left: auto; font: 12px/16px var(--mono); color: var(--fg3); }
-.lede { margin: 8px 0 0; max-width: 40rem; font-size: 16px; color: var(--fg2); }
-.state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-top: 20px; }
+.lede { margin: 4px 0 0; max-width: 44rem; font-size: 14px; color: var(--fg2); }
+.state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 16px; margin-top: 10px; }
 .overall { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; }
-.overall .headline { font-size: 18px; font-weight: 500; overflow-wrap: anywhere; }
+.overall .headline { font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
 .overall .detail { color: var(--fg2); }
 .overall a.detail { text-decoration-color: var(--line-strong); }
 .run { margin: 0; font-size: 13px; color: var(--fg3); }
@@ -662,9 +681,36 @@ h1 .ac { stroke: var(--accent); }
 .st .dot, .need-h .dot, .empty .dot { margin-top: calc(.75em - 4px); }  /* centred on the first line (line-height 1.5) */
 .dot.good { background: var(--good); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
 .dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--off); }
-section { margin-top: 48px; }
-h2 { margin: 0; font-size: 18px; font-weight: 500; }
-.sub { margin: 4px 0 16px; color: var(--fg2); }
+/* Tabs without a script: the panel the address names (#activity, or anything inside one, such as #needs) shows,
+   Overview when it names none. A browser without :has shows every panel, one under another. */
+.tabs { position: sticky; top: 0; z-index: 1; background: var(--card); border-bottom: 1px solid var(--line); }
+.tabs .wrap { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.tabs a { flex: none; padding: 10px 10px 8px; font-size: 14px; font-weight: 500; color: var(--fg2); text-decoration: none;
+  border-bottom: 2px solid transparent; }
+.tabs a:hover { color: var(--fg); }
+body:not(:has(main :target)) .tabs a[href="#overview"], body:has(#overview:target, #overview :target) .tabs a[href="#overview"],
+body:has(#activity:target) .tabs a[href="#activity"], body:has(#how:target, #how :target) .tabs a[href="#how"],
+body:has(#settings:target, #settings :target) .tabs a[href="#settings"] { color: var(--fg); border-bottom-color: var(--accent); }
+.panel, .panel [id] { scroll-margin-top: 100vh; }  /* a tab opens at the top of the page, under the header */
+.panel { padding-top: 20px; }
+.panel:not(:target):not(:has(:target)) { display: none; }
+main:not(:has(:target)) #overview { display: block; }
+.cols { display: grid; gap: 24px; }
+h2 { margin: 0; font-size: 16px; font-weight: 500; }
+h2.next { margin-top: 24px; }
+.sub { margin: 2px 0 12px; font-size: 14px; color: var(--fg2); }
+.tiles, .latest { list-style: none; margin: 0; padding: 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 6px; }
+.tile { display: grid; gap: 2px; padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+.tile.bad { border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
+.tile .name { font-size: 14px; }
+.tile .st { margin: 0; font-size: 12px; color: var(--fg2); }
+.latest span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  overflow-wrap: anywhere; }
+.latest li { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; padding: 6px 0; font-size: 14px;
+  border-bottom: 1px solid var(--line); }
+.latest time { font-size: 12px; line-height: 21px; color: var(--fg3); }
+.more-link { margin: 8px 0 0; font-size: 14px; }
 .flow, .nodes, .folders, .needs, .events, .rules, .rows { list-style: none; margin: 0; padding: 0; }
 .flow { display: none; }  /* the diagram, on a wide screen; a narrow one gets .flow-list */
 .stage { position: relative; min-width: 0; }
@@ -705,38 +751,48 @@ h2 { margin: 0; font-size: 18px; font-weight: 500; }
 .more .use { margin: 0; }
 .more .muted { margin: 0 0 4px; font-size: 13px; color: var(--fg3); overflow-wrap: anywhere; }
 .needs { display: grid; gap: 8px; }
-.need { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; }
+.need { background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+.need summary { padding: 10px 14px; cursor: pointer; list-style: none; }
+.need summary::-webkit-details-marker { display: none; }
+.need details[open] summary { padding-bottom: 0; }
+.need-b { padding: 0 14px 10px 30px; }
 .need.bad { border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
 .need h3 { margin: 0; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
 .need .meta { grid-column: 2; font: 12px/16px var(--mono); color: var(--fg3); }
-.why { margin: 4px 0 0; color: var(--fg2); overflow-wrap: anywhere; }
-.fix { margin: 8px 0 0; padding: 8px 12px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }
+.why { margin: 2px 0 0; font-size: 14px; color: var(--fg2); overflow-wrap: anywhere; }
+.fix { margin: 6px 0 0; padding: 6px 10px; font-size: 14px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }
 .fix b { font-weight: 500; margin-right: 4px; }
 .empty { margin: 0; padding: 12px 16px; background: var(--card);
   border: 1px solid var(--line); border-radius: 12px; color: var(--fg2); }
-.day { margin: 24px 0 0; padding-bottom: 6px; font-size: 13px; font-weight: 500; color: var(--fg2); border-bottom: 1px solid var(--line); }
+.day { margin: 16px 0 0; padding-bottom: 4px; font-size: 13px; font-weight: 500; color: var(--fg2); border-bottom: 1px solid var(--line); }
 .day:first-child { margin-top: 0; }
-.events li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
-.events time { font: 12px/22px var(--mono); color: var(--fg3); font-variant-numeric: tabular-nums; }
+.events li { border-bottom: 1px solid var(--line); }
+.events summary, .events .line { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 10px; padding: 6px 0;
+  font-size: 14px; }
+.events summary { cursor: pointer; list-style: none; }
+.events summary::-webkit-details-marker { display: none; }
+.events summary:hover .what { text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+.events time { font: 12px/21px var(--mono); color: var(--fg3); font-variant-numeric: tabular-nums; }
 .what { margin: 0; overflow-wrap: anywhere; }
-.events .why { font-size: 13px; }
-.rules { display: grid; gap: 12px; }
+.events .why { margin: 0 0 8px 54px; font-size: 13px; }
+.rules { display: grid; gap: 10px; }
 .rules li { padding-left: 12px; border-left: 2px solid var(--line-strong); }
 .rules b { display: block; font-weight: 500; }
-.rules span { color: var(--fg2); font-size: 14px; }
+.rules b { font-size: 14px; }
+.rules span { color: var(--fg2); font-size: 13px; }
 details.report { margin-top: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
 details.report summary { cursor: pointer; padding: 12px 16px; font-weight: 500; }
 .md { padding: 0 16px 12px; font-size: 14px; overflow-x: auto; }
 .md h3 { margin: 16px 0 4px; font-size: 14px; font-weight: 500; }
 .md p, .md ul { margin: 4px 0; } .md ul { padding-left: 20px; } .md li { overflow-wrap: anywhere; }
 .md table { border-collapse: collapse; } .md th, .md td { padding: 4px 12px 4px 0; text-align: left; border-bottom: 1px solid var(--line); }
-.msg { margin: 24px 0 0; padding: 12px 16px; background: var(--card); border: 1px solid var(--accent-line); border-radius: 12px; }
+.msg { margin: 16px 0 0; padding: 12px 16px; background: var(--card); border: 1px solid var(--accent-line); border-radius: 12px; }
 .msg.error { border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
 form.settings { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
-fieldset { min-width: 0; margin: 0 0 24px; padding: 0; border: 0; }
+fieldset { min-width: 0; margin: 0 0 20px; padding: 0; border: 0; }
 legend { padding: 0; font-weight: 500; }
 .hint { margin: 4px 0 0; font-size: 13px; color: var(--fg2); }
-.field { display: grid; gap: 4px; margin-top: 16px; }
+.field { display: grid; gap: 4px; margin-top: 12px; }
 .field-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
 label { font-weight: 500; }
 .src { font-size: 13px; color: var(--fg2); }
@@ -747,15 +803,14 @@ input[type=text], input[type=password] { width: 100%; height: 40px; padding: 0 1
 button { height: 40px; padding: 0 20px; font: inherit; font-weight: 500; color: var(--on-accent); background: var(--accent);
   border: 0; border-radius: 8px; cursor: pointer; transition: background-color .15s cubic-bezier(.22,1,.36,1); }
 button:hover { background: color-mix(in srgb, var(--accent) 86%, var(--fg)); }
-footer { margin: 48px 0 32px; font-size: 13px; color: var(--fg3); }
+footer { margin: 32px 0 24px; font-size: 13px; color: var(--fg3); }
 @media (min-width: 720px) { .wrap { padding: 0 24px; } }
-@media (min-width: 960px) {  /* the diagram across the top, then Needs you beside Recent activity */
+@media (min-width: 840px) {  /* Needs you beside the apps; the diagram; the rules in two columns */
+  .cols { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 40px; }
   .flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; }
   .flow-list { display: none; }
-  .layout { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 48px;
-    grid-template-areas: "connects connects" "needs activity" "rules settings"; }
-  #connects { grid-area: connects; } #needs { grid-area: needs; } #activity { grid-area: activity; }
-  #rules { grid-area: rules; } #settings { grid-area: settings; }
+  .rules { grid-template-columns: 1fr 1fr; column-gap: 32px; }
+  #settings form { max-width: 640px; }
 }
 """
 
@@ -769,10 +824,10 @@ SCRIPT = """// Downloads Keeper: every 30 s while the page is visible, fetch the
         for (const [id, part] of Object.entries(parts || {})) {
           const el = document.getElementById(id);
           if (!el || el.dataset.h === part.h || el.contains(document.activeElement)) continue;
-          const open = new Set([...el.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
+          const seen = new Map([...el.querySelectorAll("details[data-k]")].map((d) => [d.dataset.k, d.open]));
           el.innerHTML = part.html;
           el.dataset.h = part.h;
-          for (const d of el.querySelectorAll("details[data-k]")) d.open = open.has(d.dataset.k);  // as the owner left them
+          for (const d of el.querySelectorAll("details[data-k]")) if (seen.has(d.dataset.k)) d.open = seen.get(d.dataset.k);  // as the owner left them
         }
       })
       .catch(() => {});  // offline, signed out of Umbrel, or the app is restarting: the next refresh tries again
@@ -786,8 +841,9 @@ ICON = ('<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="cur
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 '
         '0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'
         '<path class="ac" d="M12 10v6m3-3-3 3-3-3"/></svg>')  # the app's icon: Lucide folder-down
-LIVE = ("live-status", "live-run", "live-flow", "live-needs", "live-activity")  # the parts /live sends again
-ACTIVITY = 60  # events shown
+LIVE = ("live-status", "live-run", "live-flow", "live-needs", "live-apps", "live-latest", "live-activity")  # /live
+ACTIVITY = 40  # events under Activity; `keeper events -n 200` has more
+LATEST = 5  # events on the Overview
 
 
 def dot(tone: str) -> str:
@@ -891,9 +947,28 @@ def render_needs(needs: list[Need]) -> str:
         meta = f'<span class="meta">{esc(n.meta)}</span>' if n.meta else ""
         why = f'<p class="why">{esc(n.why)}</p>' if n.why else ""
         go = ' <a href="#settings">Go to Settings</a>' if n.settings else ""
-        items.append(f'<li class="need {n.tone}"><div class="need-h">{dot(n.tone)}<h3>{esc(n.title)}</h3>{meta}</div>'
-                     f'{why}<p class="fix"><b>Fix:</b>{crumbs(n.fix)}{go}</p></li>')
+        opened = " open" if n.tone == "bad" else ""  # what stops the keeper is read at once; the rest one tap away
+        items.append(f'<li class="need {n.tone}"><details data-k="{esc(n.key)}"{opened}><summary class="need-h">'
+                     f'{dot(n.tone)}<h3>{esc(n.title)}</h3>{meta}</summary>'
+                     f'<div class="need-b">{why}<p class="fix"><b>Fix:</b>{crumbs(n.fix)}{go}</p></div></details></li>')
     return f'<ul class="needs">{"".join(items)}</ul>'
+
+
+def render_apps(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> str:
+    """Every box of How it connects that has a status, one small tile each: the Overview's answer to "does it all
+    run". What each one is for is under How it works, and in each tile's tooltip."""
+    nodes = [n for _, stage in flow_stages(state, keys, user, now) for n in stage if n.status]
+    return '<ul class="tiles">' + "".join(
+        f'<li class="tile {n.status.tone}" title="{esc(n.use)}"><span class="name">{esc(n.name)}</span>'
+        f'<span class="st">{dot(n.status.tone)}<span>{esc(n.status.label)}</span></span></li>' for n in nodes) + "</ul>"
+
+
+def render_latest(state: dict, now: float) -> str:
+    entries = events(state)[:LATEST]
+    if not entries:
+        return f'<p class="empty">{dot("off")}<span>Nothing yet.</span></p>'
+    return '<ol class="latest">' + "".join(
+        f'<li><time>{esc(ago(e[0], now))}</time><span>{esc(sentence(e)[0])}</span></li>' for e in entries) + "</ol>"
 
 
 def day(ts: float, now: float) -> str:
@@ -915,9 +990,10 @@ def render_activity(state: dict, now: float) -> str:
         for entry in group:
             what, why = sentence(entry)
             t = time.localtime(entry[0])
-            rows.append(f'<li><time datetime="{time.strftime("%Y-%m-%dT%H:%M", t)}">{time.strftime("%H:%M", t)}</time>'
-                        f'<div><p class="what">{esc(what)}</p>'
-                        + (f'<p class="why">{crumbs(why)}</p>' if why else "") + "</div></li>")
+            stamp = f'<time datetime="{time.strftime("%Y-%m-%dT%H:%M", t)}">{time.strftime("%H:%M", t)}</time>'
+            rows.append(f'<li><details data-k="{entry[0]}"><summary>{stamp}<span class="what">{esc(what)}</span>'
+                        f'</summary><p class="why">{crumbs(why)}</p></details></li>' if why else
+                        f'<li><div class="line">{stamp}<span class="what">{esc(what)}</span></div></li>')
         out.append(f'<h3 class="day">{esc(label)}</h3><ol class="events">{"".join(rows)}</ol>')
     return "".join(out)
 
@@ -932,7 +1008,7 @@ def render_status(state: dict, needs: list[Need], now: float) -> str:
 def render_run(state: dict, now: float) -> str:
     last = state.get("last_run")
     ran = f"Last run {ago(last, now)}" if isinstance(last, (int, float)) and last else "Not run yet"
-    return f'<p class="run">{esc(ran)} · sorts every {esc(every())} · repairs settings every hour</p>'
+    return f'<p class="run">{esc(ran)} · every {esc(every())}</p>'
 
 
 def every() -> str:
@@ -944,7 +1020,9 @@ def live_parts(state: dict, keys: dict[str, tuple[str, str]], user: str, now: fl
     them again for app.js to swap in."""
     needs = needs_you(state, now)
     return dict(zip(LIVE, (render_status(state, needs, now), render_run(state, now),
-                           render_flow(state, keys, user, now), render_needs(needs), render_activity(state, now))))
+                           render_flow(state, keys, user, now), render_needs(needs),
+                           render_apps(state, keys, user, now), render_latest(state, now),
+                           render_activity(state, now))))
 
 
 def live_json(parts: dict[str, str]) -> dict[str, dict[str, str]]:
@@ -1038,31 +1116,34 @@ def page(state: dict, report: str, keys: dict[str, tuple[str, str]], saved: dict
 <body>
 <header class="top"><div class="wrap">
 <div class="title"><h1>{ICON}Downloads Keeper</h1><span class="version">{esc(version)}</span></div>
-<p class="lede">Keeps your Downloads sorted and hands movies and shows to Radarr and Sonarr, so they land in Jellyfin.</p>
+<p class="lede">Sorts what lands in Downloads: movies to Radarr, shows to Sonarr, so they play in Jellyfin. The rest
+goes to Files/.</p>
 <div class="state">{live("live-status", ' aria-live="polite"')}{live("live-run")}</div>
 </div></header>
+<nav class="tabs" aria-label="Sections"><div class="wrap"><a href="#overview">Overview</a><a href="#activity">Activity</a>
+<a href="#how">How it works</a><a href="#settings">Settings</a></div></nav>
 <main class="wrap">
 {message}
-<div class="layout">
-<section id="needs" aria-labelledby="needs-h"><h2 id="needs-h">Needs you</h2>
-<p class="sub">What the keeper could not do on its own.</p>
-{live("live-needs")}</section>
-<section id="connects" aria-labelledby="flow-h"><h2 id="flow-h">How it connects</h2>
-<p class="sub">Where downloads come from, where the keeper sends them, and whether each app answers. Checked every
-{esc(every())}.</p>
-{live("live-flow")}</section>
-<section id="activity" aria-labelledby="activity-h"><h2 id="activity-h">Recent activity</h2>
-<p class="sub">What it did and why, newest first.</p>
+<section id="overview" class="panel" aria-label="Overview"><div class="cols">
+<div id="needs"><h2>Needs you</h2><p class="sub">What the keeper could not do on its own, and where to fix it.</p>
+{live("live-needs")}</div>
+<div><h2>Apps</h2><p class="sub">Checked every {esc(every())}. <a href="#how">What each one does</a></p>
+{live("live-apps")}
+<h2 class="next">Latest</h2>{live("live-latest")}<p class="more-link"><a href="#activity">All activity</a></p></div>
+</div></section>
+<section id="activity" class="panel" aria-labelledby="activity-h"><h2 id="activity-h">Activity</h2>
+<p class="sub">What it did and why, newest first. Tap a line for the reason.</p>
 {live("live-activity")}</section>
-<section id="rules" aria-labelledby="rules-h"><h2 id="rules-h">What it does</h2>
-<p class="sub">The rules behind everything above.</p>
+<section id="how" class="panel" aria-labelledby="how-h"><h2 id="how-h">How it works</h2>
+<p class="sub" id="connects">Where downloads come from, where the keeper sends them, and whether each app answers.</p>
+{live("live-flow")}
+<h2 class="next" id="rules">The rules it follows</h2>
 {render_rules()}
 <details class="report"><summary>Keeper report, as written to Downloads</summary><div class="md">{report_html}</div>
 </details></section>
-<section id="settings" aria-labelledby="settings-h"><h2 id="settings-h">Settings</h2>
+<section id="settings" class="panel" aria-labelledby="settings-h"><h2 id="settings-h">Settings</h2>
 <p class="sub">Saved here, in the app's own data folder.</p>
 {render_settings(keys, saved, user)}</section>
-</div>
 <footer>Downloads Keeper {esc(version)} · <a href="https://github.com/kshanxs/downloads-keeper">Source and help</a></footer>
 </main></body></html>
 """
@@ -1139,7 +1220,7 @@ class Handler(BaseHTTPRequestHandler):
         atomic_write(KEYS_FILE, json.dumps(keys, indent=1) + "\n", 0o600)
         if login:
             set_login(*login)
-        self.send(303, location="./?saved=1")
+        self.send(303, location="./?saved=1#settings")
 
     def log_message(self, format, *args) -> None:  # noqa: A002 (the base class's name)
         pass

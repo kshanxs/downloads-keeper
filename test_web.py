@@ -166,11 +166,43 @@ class Page(unittest.TestCase):
         for part, html_ in web.live_parts(self.STATE, keys, "", 1060).items():  # app.js swaps these in
             self.assertIn(f'<div id="{part}" data-h="{web.digest(html_)}"', out)
 
-    def test_a_phone_reads_needs_you_first(self):
-        out = web.page(self.STATE, "", web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), {}, "", 1060, "1.0.4")
-        sections = re.findall(r'<section id="([a-z]+)"', out)
-        self.assertEqual(sections, ["needs", "connects", "activity", "rules", "settings"])
-        self.assertLess(out.index('<section id="needs"'), out.index('<ol class="flow">'))
+    def test_the_page_is_four_tabs_and_opens_on_what_needs_you(self):
+        out = web.page(self.STATE, "", web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), {}, "", 1060, "1.0.5")
+        self.assertEqual(re.findall(r'<section id="([a-z]+)" class="panel"', out),
+                         ["overview", "activity", "how", "settings"])
+        self.assertEqual(re.findall(r'<nav class="tabs".*?</nav>', out, re.S)[0].count("<a "), 4)
+        for tab in ("overview", "activity", "how", "settings"):
+            self.assertIn(f'<a href="#{tab}">', out)
+        self.assertIn("main:not(:has(:target)) #overview { display: block; }", out)  # no address: the Overview
+        overview = out.split('<section id="overview"')[1].split("</section>")[0]
+        self.assertLess(overview.index('id="needs"'), overview.index('id="live-apps"'))  # a phone reads Needs you first
+        self.assertIn('href="#needs"', out)  # the headline still leads there
+
+    def test_the_overview_shows_every_app_as_a_tile_and_the_latest_events(self):
+        keys = web.api_keys({}, {"FOUND_RADARR_KEY": KEY})
+        tiles = web.render_apps(self.STATE, keys, "", 1060)
+        self.assertEqual(len(re.findall(r'<li class="tile', tiles)), 11)  # every box with a status: not Media
+        self.assertIn('<li class="tile bad" title="Matches each show and imports its episodes into Media/TV.">'
+                      '<span class="name">Sonarr</span>', tiles)
+        latest = web.render_latest(self.STATE, 1060)
+        self.assertEqual(latest.count("<li>"), 2)
+        self.assertIn("Recognised Dune.2021 as Dune (2021) and handed it to Radarr", latest)
+        many = {"events": [[1000 - i, f"e{i}"] for i in range(20)]}
+        self.assertEqual(web.render_latest(many, 1060).count("<li>"), web.LATEST)
+
+    def test_what_stops_the_keeper_is_open_and_the_rest_is_one_line_each(self):
+        needs = web.needs_you(self.STATE, 1060)
+        out = web.render_needs(needs)
+        self.assertEqual(out.count("<details "), len(needs))
+        self.assertEqual(out.count(" open>"), len([n for n in needs if n.tone == "bad"]))
+        self.assertIn('<details data-k="sonarr" open><summary class="need-h">', out)
+
+    def test_an_activity_line_keeps_its_reason_one_tap_away(self):
+        out = web.render_activity(self.STATE, 1060)
+        dune = out.split("Recognised Dune.2021")[0].rsplit("<li>", 1)[1]
+        self.assertTrue(dune.startswith("<details data-k="))
+        self.assertIn('<p class="why">It seeds from Torrents/Movies', out)
+        self.assertIn('<div class="line"><time', out)  # an old event has no reason: a plain line
 
     def test_on_a_phone_each_box_of_the_diagram_is_one_row_with_its_status(self):
         diagram, rows = web.render_flow(self.STATE, web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), "", 1060).split(
@@ -242,7 +274,7 @@ class Server(DataDir):
 
     def test_saving_keys_and_login(self):
         status, headers, _ = self.post(f"radarr={KEY}&remote_user=phone&remote_password=correct+horse")
-        self.assertEqual((status, headers["Location"]), (303, "./?saved=1"))
+        self.assertEqual((status, headers["Location"]), (303, "./?saved=1#settings"))
         self.assertEqual(json.loads(web.KEYS_FILE.read_text()), {"radarr": KEY})
         self.assertEqual(stat.S_IMODE(web.KEYS_FILE.stat().st_mode), 0o600)
         user, hashed = web.HTPASSWD.read_text().strip().split(":", 1)
@@ -494,6 +526,8 @@ class Sentences(unittest.TestCase):
         (dict(kind="jellyfin_library"), "A Jellyfin library points at all of Downloads", "Media/Movies"),
         (dict(kind="check_failed", app="Prowlarr", error="timed out"), "Could not reach Prowlarr for the hourly check",
          "timed out"),
+        (dict(kind="cli", name="X", how="retry"), "Trying X again from the start", "keeper command"),
+        (dict(kind="cli", name="X", how="dismiss"), "Took X off Needs you", "keeper command"),
         (dict(kind="state_reset", bad="state.json.bad-1"),
          "Set an unreadable state.json aside as state.json.bad-1 and started fresh", "files are untouched"),
     ]
@@ -553,7 +587,8 @@ class AppStates(unittest.TestCase):
         self.assertEqual(web.recyclarr_status(keys).tone, "warn")
         self.assertEqual(web.recyclarr_status(web.api_keys({"sonarr": KEY}, {"FOUND_RADARR_KEY": KEY})).tone, "good")
         self.assertEqual(web.phone_status("phone"), web.Status("Login set for phone", "good"))
-        self.assertIn("refuses everyone", web.phone_status("").label)
+        self.assertEqual(web.phone_status("").label, "No login yet")  # short enough for a tile
+        self.assertIn("refuses everyone", web.phone_status("").detail)
 
 
 class NeedsYou(unittest.TestCase):

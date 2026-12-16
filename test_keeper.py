@@ -420,7 +420,7 @@ class LibraryRoots(Downloads):
         with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr"), mock.patch.object(keeper, "QBIT", ""), \
                 mock.patch.object(web, "setup"), mock.patch.object(web, "serve"), \
                 mock.patch.object(keeper.sys, "argv", ["keeper.py"]), \
-                mock.patch.object(keeper.time, "sleep", side_effect=sleep), \
+                mock.patch.object(keeper, "wait", side_effect=sleep), \
                 mock.patch.object(keeper, "transmission", side_effect=transmission), \
                 mock.patch.object(keeper, "radarr", side_effect=radarr):
             with self.assertRaises(Stop):
@@ -836,7 +836,7 @@ class Settings(Downloads):
         with mock.patch.dict(keeper.KEYS, clear=True), found_keys("radarr"), \
                 mock.patch.object(web, "setup"), mock.patch.object(web, "serve"), \
                 mock.patch.object(keeper.sys, "argv", ["keeper.py"]), \
-                mock.patch.object(keeper.time, "sleep", side_effect=sleep), \
+                mock.patch.object(keeper, "wait", side_effect=sleep), \
                 mock.patch.object(keeper, "handle_torrents"), mock.patch.object(keeper, "enforce_seed_time"), \
                 mock.patch.object(keeper, "tidy"), mock.patch.object(keeper, "report") as report, \
                 mock.patch.object(keeper, "fix_settings", side_effect=OSError("Transmission down")) as fix:
