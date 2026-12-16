@@ -47,6 +47,7 @@ DEFAULT_RECYCLARR = Path(__file__).with_name("recyclarr.yml")
 VERSION_FILE = Path(__file__).with_name("VERSION")
 REQUESTS = DATA / "requests"  # <id>.json from cli.py, <id>.out back from the loop (keeper.apply_requests)
 CLI_DIR = DATA / "cli"
+CONTAINER_DOWNLOADS = "/downloads"  # where the app's compose file mounts Downloads, as recorded paths begin
 
 APPS = {"radarr": "Radarr", "sonarr": "Sonarr", "prowlarr": "Prowlarr", "jellyfin": "Jellyfin"}
 OPTIONAL = {"prowlarr", "jellyfin"}  # only for the hourly checks: an indexer proxy, a library on all of Downloads
@@ -689,12 +690,14 @@ h1 .ac { stroke: var(--accent); }
   border-bottom: 2px solid transparent; }
 .tabs a:hover { color: var(--fg); }
 body:not(:has(main :target)) .tabs a[href="#overview"], body:has(#overview:target, #overview :target) .tabs a[href="#overview"],
-body:has(#activity:target) .tabs a[href="#activity"], body:has(#how:target, #how :target) .tabs a[href="#how"],
+body:has(#activity:target, #activity :target) .tabs a[href="#activity"], body:has(#how:target, #how :target) .tabs a[href="#how"],
 body:has(#settings:target, #settings :target) .tabs a[href="#settings"] { color: var(--fg); border-bottom-color: var(--accent); }
-.panel, .panel [id] { scroll-margin-top: 100vh; }  /* a tab opens at the top of the page, under the header */
-.panel { padding-top: 20px; }
-.panel:not(:target):not(:has(:target)) { display: none; }
-main:not(:has(:target)) #overview { display: block; }
+.panel { padding-top: 20px; scroll-margin-top: 48px; }
+@supports selector(:has(*)) {
+  .panel, #needs { scroll-margin-top: 100vh; }  /* a tab opens at the top of the page, under the header */
+  .panel:not(:target):not(:has(:target)) { display: none; }
+  main:not(:has(:target)) #overview { display: block; }
+}
 .cols { display: grid; gap: 24px; }
 h2 { margin: 0; font-size: 16px; font-weight: 500; }
 h2.next { margin-top: 24px; }
@@ -991,7 +994,7 @@ def render_activity(state: dict, now: float) -> str:
             what, why = sentence(entry)
             t = time.localtime(entry[0])
             stamp = f'<time datetime="{time.strftime("%Y-%m-%dT%H:%M", t)}">{time.strftime("%H:%M", t)}</time>'
-            rows.append(f'<li><details data-k="{entry[0]}"><summary>{stamp}<span class="what">{esc(what)}</span>'
+            rows.append(f'<li><details data-k="{entry[0]}-{digest(str(entry[1]))[:8]}"><summary>{stamp}<span class="what">{esc(what)}</span>'
                         f'</summary><p class="why">{crumbs(why)}</p></details></li>' if why else
                         f'<li><div class="line">{stamp}<span class="what">{esc(what)}</span></div></li>')
         out.append(f'<h3 class="day">{esc(label)}</h3><ol class="events">{"".join(rows)}</ol>')
@@ -1077,7 +1080,7 @@ def render_settings(keys: dict[str, tuple[str, str]], saved: dict[str, str], use
                       f'placeholder="{esc(hint)}"></div>')
     login = (f"Phone apps sign in to Transmission on port 9092 as <b>{esc(user)}</b>." if user else
              "No login yet: port 9092 refuses everyone until you set one.")
-    return f"""<form class="settings" method="post" action="settings">
+    return f"""<form class="settings" method="post" action="settings#settings">
 <fieldset><legend>API keys</legend>
 <p class="hint">Radarr, Sonarr and Prowlarr keys are read from those apps when this app starts. Fill in a key only if
 it is missing or wrong: a key saved here wins over a found one and is used within a minute. Jellyfin's key is in

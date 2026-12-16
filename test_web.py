@@ -174,6 +174,7 @@ class Page(unittest.TestCase):
         for tab in ("overview", "activity", "how", "settings"):
             self.assertIn(f'<a href="#{tab}">', out)
         self.assertIn("main:not(:has(:target)) #overview { display: block; }", out)  # no address: the Overview
+        self.assertIn('action="settings#settings"', out)  # a refused form opens on Settings, with its errors
         overview = out.split('<section id="overview"')[1].split("</section>")[0]
         self.assertLess(overview.index('id="needs"'), overview.index('id="live-apps"'))  # a phone reads Needs you first
         self.assertIn('href="#needs"', out)  # the headline still leads there

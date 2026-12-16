@@ -38,12 +38,15 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # the data folder holds no __pycache__
 HERE = Path(__file__).resolve().parent
-if "DATA_DIR" not in os.environ and HERE.name == "cli" and (HERE.parent / "state.json").exists():
+ON_HOST = "DATA_DIR" not in os.environ and HERE.name == "cli" and \
+    any((HERE.parent / f).exists() for f in ("state.json", "recyclarr", "transmission-remote"))
+if ON_HOST:
     os.environ["DATA_DIR"] = str(HERE.parent)  # the copy in the data folder, run on the host
 sys.path.insert(0, str(HERE))
 import web  # noqa: E402
 
-WAIT = 120  # seconds to wait for the keeper loop to answer a request
+WAIT = 120  # seconds to wait for the keeper loop to answer a request and finish the run it woke
+MCP_WAIT = 50  # under the 60 s an MCP client gives a tool call
 
 # What an agent can do about each kind of entry under Needs you, beyond the fix the page shows the owner.
 HINTS = {
@@ -75,6 +78,23 @@ def state() -> dict:
     return web.read_json(web.STATE_FILE)
 
 
+def exists(path: str) -> bool:
+    """Whether a folder the keeper recorded (a path in its container, under /downloads) is still there. On the host
+    it is looked for in the Downloads folder Umbrel mounts there; when that cannot be found it counts as there, so
+    nothing is left out."""
+    if not ON_HOST or os.path.lexists(web.CONTAINER_DOWNLOADS):
+        return os.path.lexists(path)
+    host = web.DATA.parent.parent.parent / "home" / "Downloads"  # <umbrel>/app-data/<app>/data -> <umbrel>/home
+    rel = web.short(path)
+    if rel == path or not host.is_dir():
+        return True
+    return os.path.lexists(host / rel)
+
+
+def needs(st: dict, now: float) -> list:
+    return web.needs_you(st, now, exists)
+
+
 def need_record(st: dict, nid: str) -> tuple[str, str, object]:
     """(kind, key, the keeper's record) for a need id; kind is look, kept or the id itself."""
     kind, _, key = nid.partition(":")
@@ -93,6 +113,8 @@ def actions(st: dict, n: web.Need) -> tuple[list[str], str]:
         source = rec.get("source")
         if rec.get("kind") == "still_importing":
             return ["dismiss"], HINTS["still"].format(id=n.key)
+        if rec.get("kind") == "error":
+            return ["run"], HINTS["errors"]
         if source in ("torrent", "loose"):
             return ["retry", "dismiss"], HINTS[source].format(id=n.key)
         return ["dismiss"], ""
@@ -108,8 +130,8 @@ def actions(st: dict, n: web.Need) -> tuple[list[str], str]:
 
 
 def status_data(st: dict, now: float) -> dict:
-    needs = web.needs_you(st, now)
-    s = web.overall(st, needs, now)
+    found = needs(st, now)
+    s = web.overall(st, found, now)
     last = st.get("last_run") if isinstance(st.get("last_run"), (int, float)) else None
     apps = {}
     for app in web.FLOW_APPS:
@@ -117,7 +139,7 @@ def status_data(st: dict, now: float) -> dict:
         apps[app] = {"name": web.FLOW_APPS[app].name, "status": a.label, "tone": a.tone, "detail": a.detail}
     return {"version": web.version(), "status": s.label, "tone": s.tone, "detail": s.detail,
             "last_run": last, "last_run_ago": web.ago(last, now),
-            "needs": [needs_data(st, n) for n in needs], "apps": apps,
+            "needs": [needs_data(st, n) for n in found], "apps": apps,
             "problems": web._dict(st.get("problems")), "data": str(web.DATA)}
 
 
@@ -161,33 +183,39 @@ def report_text() -> str:
 # ----------------------------------------------------------------------------- asking the keeper loop
 
 def ask(action: str, nid: str = "", timeout: float = WAIT) -> str:
-    """Leaves a request for the keeper loop and waits for its answer; `run` also waits for the run to end."""
-    before = state().get("last_run") or 0
+    """Leaves a request for the keeper loop and waits for its answer, then for the run that carried it out to end,
+    so what the next command reads already shows it."""
     rid = web.ask(action, nid)
     out = web.REQUESTS / f"{rid}.out"
     end = time.time() + timeout
-    while time.time() < end:
-        if out.exists():
-            try:
-                answer = json.loads(out.read_text())
-            except ValueError:  # being written: read it again
-                time.sleep(0.2)
-                continue
-            out.unlink(missing_ok=True)
-            if not answer.get("ok"):
-                raise Refused(str(answer.get("message")))
-            while time.time() < end and (state().get("last_run") or 0) <= before:  # the run the request woke
-                time.sleep(0.5)
-            return str(answer.get("message"))
+    while time.time() < end and not out.exists():
         time.sleep(0.25)
-    last = state().get("last_run")
-    raise Refused(f"the keeper did not answer within {int(timeout)} s (last run {web.ago(last, time.time())}). "
-                  "It runs the request once it is back; check that the app runs.")
+    if not out.exists():
+        last = state().get("last_run")
+        raise Refused(f"the keeper did not answer within {int(timeout)} s (last run {web.ago(last, time.time())}). "
+                      "It does it once it is back; check that the app runs.")
+    answer = {}
+    while not answer:
+        try:
+            answer = json.loads(out.read_text())
+        except ValueError:  # being written
+            time.sleep(0.1)
+    out.unlink(missing_ok=True)
+    if not answer.get("ok"):
+        raise Refused(str(answer.get("message")))
+    while (state().get("last_run") or 0) <= (answer.get("after") or 0):
+        if time.time() >= end:
+            raise Refused(f"{answer.get('message')}, but the run had not ended within {int(timeout)} s: "
+                          "`keeper status` shows it once it has")
+        time.sleep(0.25)
+    return str(answer.get("message"))
 
 
 def set_key(app: str, key: str) -> str:
     if app not in web.APPS:
         raise Refused(f"no such app {app!r}: one of {', '.join(web.APPS)}")
+    if not key.strip():
+        raise Refused("no key on stdin")
     keys, _, errors = web.apply_form({app: [key]}, web.saved_keys(), web.login_user())
     if errors:
         raise Refused(errors[0])
@@ -235,7 +263,7 @@ def run_command(cmd: str, args: dict) -> object:
         return status_data(state(), now)
     if cmd == "needs":
         st = state()
-        return [needs_data(st, n) for n in web.needs_you(st, now)]
+        return [needs_data(st, n) for n in needs(st, now)]
     if cmd == "events":
         return events_data(state(), max(1, min(int(args.get("limit") or 20), 200)))
     if cmd == "show":
@@ -293,6 +321,8 @@ def mcp(stdin=sys.stdin, stdout=sys.stdout) -> None:
         stdout.flush()
 
     for line in stdin:
+        if not line.strip():
+            continue
         try:
             msg = json.loads(line)
         except ValueError:
@@ -301,6 +331,9 @@ def mcp(stdin=sys.stdin, stdout=sys.stdout) -> None:
         if not isinstance(msg, dict) or "id" not in msg:
             continue  # a notification, such as notifications/initialized
         method, params, mid = msg.get("method"), msg.get("params") or {}, msg["id"]
+        if not isinstance(params, dict):
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "params must be an object"}})
+            continue
         if method == "initialize":
             result = {"protocolVersion": params.get("protocolVersion") or "2025-06-18",
                       "capabilities": {"tools": {}},
@@ -318,8 +351,12 @@ def mcp(stdin=sys.stdin, stdout=sys.stdout) -> None:
             if name not in TOOLS:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool {name!r}"}})
                 continue
+            args = params.get("arguments") or {}
+            if not isinstance(args, dict):
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "arguments must be an object"}})
+                continue
             try:
-                out, error = run_command(TOOLS[name][0], params.get("arguments") or {}), False
+                out, error = run_command(TOOLS[name][0], {"timeout": MCP_WAIT, **args}), False
             except Refused as e:
                 out, error = str(e), True
             except (OSError, ValueError, TypeError) as e:

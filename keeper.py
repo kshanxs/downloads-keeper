@@ -1372,7 +1372,7 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
         return True, "ran"
     if action not in ("dismiss", "retry"):
         return False, f"unknown action {action!r}"
-    kind, _, key = need.partition(":")
+    kind, colon, key = need.partition(":")
     looks, kept = state.data["needs_look"], state.data["kept"]
     if kind == "kept" and key in kept:
         if action == "retry":
@@ -1381,7 +1381,7 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
         state.event(f"dismissed from the keeper command: {name}", "cli", name=name, how=action)
         return True, f"dismissed {name}; its files stay where they are"
     if kind != "look" or key not in looks:
-        if need in ("errors", "radarr", "sonarr", "transmission") or kind == "":
+        if not colon:  # errors, an app, jellyfin-library: they clear on their own once fixed
             return False, (f"{need!r} is not something to {action}: `keeper run` tries every step again now, and an "
                            "app's entry clears once the app answers")
         return False, f"no entry {need!r} under Needs you (`keeper needs` lists them)"
@@ -1390,14 +1390,19 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
     done = "it stays sorted by hand"
     if action == "retry":
         source, subject = need_subject(key, look)
+        if _get(look, "kind") in ("still_importing", "error"):  # an import may still run: asking again doubles it
+            return False, ("nothing to retry: the keeper already tries it every run. `keeper run` tries now, and "
+                           "the entry clears on its own once it works")
         if source == "torrent":
             state.data["torrents"].pop(subject, None)
             done = "this run sorts the torrent again from the start"
         elif source == "loose":
+            if not os.path.lexists(DOWNLOADS / subject):
+                where = str(_get(look, "path") or "Files/")
+                return False, (f"it is not at the top of Downloads (it was left in {where}): move it back there "
+                               "first, then retry")
             state.data["pyload"].pop(subject, None)
-            where = str(_get(look, "path") or "")
-            done = (f"it is in {where} now: move it back to the top of Downloads to have it imported again" if where
-                    else "this run imports it again once nothing in it changed for 30 minutes")
+            done = "this run imports it again once nothing in it changed for 30 minutes"
         else:
             return False, "an entry from an older version cannot be retried: dismiss it instead"
     state.unflag(key)
@@ -1413,15 +1418,22 @@ def apply_requests(state: State) -> None:
     """Does what the `keeper` command asked, oldest first, and leaves each answer as <id>.out for it to read."""
     if not web.REQUESTS.is_dir():
         return
+    before = state.data.get("last_run") or 0  # the command waits for a run newer than this one: the one now running
+    answers = []
     for p in sorted(web.REQUESTS.glob("*.json")):
-        if p.name.startswith("."):
+        if p.name.startswith(".") or p.is_symlink() or not p.is_file():
             continue
         try:
             req = json.loads(p.read_text())
             ok, message = do_request(state, str(req.get("action")), str(req.get("id") or ""))
         except (OSError, ValueError, AttributeError) as e:
             ok, message = False, f"unreadable request: {e}"
-        web.atomic_write(web.REQUESTS / f"{p.stem}.out", json.dumps({"ok": ok, "message": message}), 0o600)
+        answers.append((p, ok, message))
+    if answers:
+        state.save()  # what was asked is kept even if this run is stopped halfway
+    for p, ok, message in answers:
+        web.atomic_write(web.REQUESTS / f"{p.stem}.out", json.dumps({"ok": ok, "message": message, "after": before}),
+                         0o600)
         p.unlink(missing_ok=True)
     for p in web.REQUESTS.glob("*.out"):  # answers nobody read: the command was stopped while it waited
         try:

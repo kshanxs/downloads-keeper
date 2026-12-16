@@ -79,12 +79,30 @@ class Requests(DataDir):
         self.assertNotIn("4f1c", data["needs_look"])
         self.assertIn("sorts the torrent again", self.answer(rid)["message"])
 
-    def test_retry_of_a_download_says_where_it_is(self):
-        moved, stayed = web.ask("retry", "look:Show.S01"), web.ask("retry", "look:Film.2020")
-        data = self.loop_once()
-        self.assertIn("in Files/Show.S01 now: move it back", self.answer(moved)["message"])
+    def test_a_download_is_retried_only_from_the_top_of_downloads(self):
+        downloads = Path(tempfile.mkdtemp(prefix="keeper-downloads-"))
+        self.addCleanup(shutil.rmtree, downloads, True)
+        (downloads / "Film.2020").mkdir()  # its import failed, so it stayed in Downloads
+        with mock.patch.object(keeper, "DOWNLOADS", downloads):
+            moved, stayed = web.ask("retry", "look:Show.S01"), web.ask("retry", "look:Film.2020")
+            data = self.loop_once()
+        self.assertFalse(self.answer(moved)["ok"])
+        self.assertIn("left in Files/Show.S01): move it back there first", self.answer(moved)["message"])
+        self.assertIn("Show.S01", data["needs_look"])  # still listed until it is back
         self.assertIn("imports it again", self.answer(stayed)["message"])
         self.assertNotIn("Film.2020", data["pyload"])  # its failed import is forgotten, so tidy starts a new one
+
+    def test_what_the_keeper_already_tries_every_run_is_not_retried(self):
+        st = json.loads(web.STATE_FILE.read_text())
+        st["needs_look"]["torrent error 4f1c"] = {"kind": "error", "name": "Wild.2024", "source": "torrent"}
+        st["torrents"]["4f1c"]["import"] = {"command": 7}  # an import still followed
+        web.STATE_FILE.write_text(json.dumps(st))
+        rid = web.ask("retry", "look:torrent error 4f1c")
+        data = self.loop_once()
+        self.assertIn("keeper run", self.answer(rid)["message"])
+        self.assertEqual(data["torrents"]["4f1c"]["import"], {"command": 7})
+        self.assertEqual(cli.actions(data, next(n for n in web.needs_you(data, NOW) if n.key == "look:torrent error 4f1c"))[0],
+                         ["run"])
 
     def test_files_left_after_seeding_can_be_dismissed_but_not_retried(self):
         retry, dismiss = web.ask("retry", "kept:9a2e"), web.ask("dismiss", "kept:9a2e")
@@ -95,10 +113,13 @@ class Requests(DataDir):
 
     def test_what_it_cannot_do_is_refused_with_why(self):
         unknown, app, bad = web.ask("dismiss", "look:nope"), web.ask("retry", "sonarr"), web.ask("explode", "")
+        jellyfin = web.ask("dismiss", "jellyfin-library")
         (web.REQUESTS / "garbled.json").write_text("{")
+        (web.REQUESTS / "a folder.json").mkdir()  # skipped, never stops the others
         data = self.loop_once()
         self.assertIn("keeper needs", self.answer(unknown)["message"])
         self.assertIn("keeper run", self.answer(app)["message"])
+        self.assertIn("keeper run", self.answer(jellyfin)["message"])
         self.assertFalse(self.answer(bad)["ok"])
         self.assertIn("unreadable", self.answer("garbled")["message"])
         self.assertEqual(len(data["needs_look"]), 3)
@@ -165,6 +186,17 @@ class Command(DataDir):
         with self.assertRaises(cli.Refused):
             cli.run_command("dismiss", {"id": "look:4f1c", "timeout": 10})  # it is gone now
 
+    def test_it_waits_for_the_run_that_carried_out_the_request(self):
+        def answer_but_never_finish():  # the run is still going: last_run is not newer than "after"
+            while not list(web.REQUESTS.glob("*.json")):
+                time.sleep(0.02)
+            req = next(web.REQUESTS.glob("*.json"))
+            (web.REQUESTS / f"{req.stem}.out").write_text(json.dumps({"ok": True, "message": "ran", "after": NOW}))
+        threading.Thread(target=answer_but_never_finish, daemon=True).start()
+        with self.assertRaises(cli.Refused) as e:
+            cli.run_command("run", {"timeout": 1})
+        self.assertIn("the run had not ended", str(e.exception))
+
     def test_a_keeper_that_does_not_answer_is_reported(self):
         with self.assertRaises(cli.Refused) as e:
             cli.run_command("run", {"timeout": 0.3})
@@ -181,6 +213,8 @@ class Command(DataDir):
         self.assertEqual(stat.S_IMODE(web.KEYS_FILE.stat().st_mode), 0o600)
         with self.assertRaises(cli.Refused):
             cli.set_key("sonarr", "short")
+        with mock.patch.object(sys, "stdin", io.StringIO("")), mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(cli.main(["set-key", "radarr"]), 1)  # nothing on stdin is not "saved"
 
     def test_exit_status_and_json_after_the_command(self):
         out = io.StringIO()
@@ -202,22 +236,45 @@ class Command(DataDir):
         self.assertEqual(data["version"], web.version())
         self.assertFalse((web.CLI_DIR / "__pycache__").exists())
 
+    def test_on_the_host_it_finds_its_data_and_the_downloads_umbrel_mounts(self):
+        umbrel = Path(tempfile.mkdtemp(prefix="keeper-umbrel-"))
+        self.addCleanup(shutil.rmtree, umbrel, True)
+        data, dune = umbrel / "app-data" / "kshan-downloads-keeper" / "data", umbrel / "home" / "Downloads" / "Dune"
+        shutil.copytree(web.DATA, data, ignore=shutil.ignore_patterns("state.json"))  # not run yet
+        keeper.install_cli()
+        shutil.copytree(web.CLI_DIR, data / "cli", dirs_exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if k != "DATA_DIR"}
+
+        def status():
+            return json.loads(subprocess.run([sys.executable, str(data / "cli" / "keeper"), "--json", "status"],
+                                             env=env, capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(status()["data"], str(data))  # found without a state.json yet
+        st = dict(STATE, kept={"9a2e": {"name": "Dune", "path": "/downloads/Dune", "ts": NOW, "files": ["x"]}})
+        (data / "state.json").write_text(json.dumps(st))
+        if os.path.lexists("/downloads"):
+            self.skipTest("this machine has a /downloads")
+        dune.mkdir(parents=True)
+        self.assertIn("kept:9a2e", [n["id"] for n in status()["needs"]])  # the container's path, on the host
+        dune.rmdir()
+        self.assertNotIn("kept:9a2e", [n["id"] for n in status()["needs"]])
+
 
 class MCP(DataDir):
     def talk(self, *messages) -> list[dict]:
         out = io.StringIO()
-        cli.mcp(io.StringIO("".join(json.dumps(m) + "\n" for m in messages) + "not json\n"), out)
+        cli.mcp(io.StringIO("".join(json.dumps(m) + "\n" for m in messages) + "\n\nnot json\n"), out)  # blank: none
         return [json.loads(line) for line in out.getvalue().splitlines()]
 
     def test_tools_over_stdio(self):
-        init, tools, status, refused, unknown, parse = self.talk(
+        init, tools, status, refused, unknown, bad, parse = self.talk(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "keeper_status"}},
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
              "params": {"name": "keeper_show", "arguments": {"id": "look:nope"}}},
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "keeper_set_key"}})
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "keeper_set_key"}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": [1]})
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertEqual(names, set(cli.TOOLS))
@@ -226,6 +283,7 @@ class MCP(DataDir):
         self.assertEqual(body["status"], "Sonarr has no API key")
         self.assertTrue(refused["result"]["isError"])
         self.assertEqual(unknown["error"]["code"], -32602)
+        self.assertEqual(bad["error"]["code"], -32602)
         self.assertEqual(parse["error"]["code"], -32700)
 
 
