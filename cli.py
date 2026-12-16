@@ -23,7 +23,7 @@ On the host it reads the data folder it sits in. It reads state.json and never w
 are requests the keeper loop carries out within a second (web.REQUESTS), so the loop stays the only writer.
 An MCP client on another machine starts it over ssh, for example:
 
-  {"command": "ssh", "args": ["umbrel@umbrel", "python3", "~/umbrel/app-data/kshan-downloads-keeper/data/cli/keeper", "mcp"]}
+  {"command": "ssh", "args": ["umbrel@umbrel.local", "python3", "~/umbrel/app-data/kshan-downloads-keeper/data/cli/keeper", "mcp"]}
 """
 
 from __future__ import annotations
