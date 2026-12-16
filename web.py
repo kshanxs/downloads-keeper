@@ -173,6 +173,15 @@ def set_login(user: str, password: str) -> None:
     atomic_write(HTPASSWD, f"{user}:{sha256_crypt(password)}\n", 0o644)  # nginx's worker user reads it
 
 
+def importing(state: dict, source: str, subject: str) -> bool:
+    """Whether Radarr or Sonarr is importing this torrent (its record holds the import) or pyLoad download (its
+    import is followed and has not failed) right now: retrying it then would ask for a second import."""
+    if source == "torrent":
+        return bool(_dict(_dict(state.get("torrents")).get(subject)).get("import"))
+    job = _dict(state.get("pyload")).get(subject)
+    return source == "loose" and isinstance(job, dict) and bool(job) and "failed" not in job
+
+
 def ask(action: str, need: str = "") -> str:
     """Leaves a request for the keeper loop, the only writer of state.json, and returns its id. The loop does it
     within a second and writes REQUESTS/<id>.out (keeper.apply_requests)."""

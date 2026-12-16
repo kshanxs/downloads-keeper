@@ -1401,7 +1401,7 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
         if _get(look, "kind") in ("still_importing", "error"):  # an import may still run: asking again doubles it
             return False, ("nothing to retry: the keeper already tries it every run. `keeper run` tries now, and "
                            "the entry clears on its own once it works")
-        if source == "torrent" and _get(state.data["torrents"].get(subject), "import"):
+        if web.importing(state.data, source, subject):
             return False, "Radarr or Sonarr is importing it right now: wait for that import to end, then retry"
         if source == "torrent":
             state.data["torrents"].pop(subject, None)

@@ -115,7 +115,7 @@ def actions(st: dict, n: web.Need) -> tuple[list[str], str]:
             return ["dismiss"], HINTS["still"].format(id=n.key)
         if rec.get("kind") == "error":
             return ["run"], HINTS["errors"]
-        if source == "torrent" and web._dict(web._dict(st.get("torrents")).get(key)).get("import"):
+        if web.importing(st, source, key.removeprefix("torrent error ").removeprefix("loose error ")):
             return ["dismiss"], HINTS["still"].format(id=n.key)
         if source in ("torrent", "loose"):
             return ["retry", "dismiss"], HINTS[source].format(id=n.key)
@@ -351,7 +351,7 @@ def mcp(stdin=sys.stdin, stdout=sys.stdout) -> None:
                                 for name, (_, desc, schema) in TOOLS.items()]}
         elif method == "tools/call":
             name = params.get("name")
-            if name not in TOOLS:
+            if not isinstance(name, str) or name not in TOOLS:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool {name!r}"}})
                 continue
             args = {} if params.get("arguments") is None else params["arguments"]

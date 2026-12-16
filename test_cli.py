@@ -143,6 +143,21 @@ class Requests(DataDir):
         self.assertEqual(cli.actions(data, next(n for n in web.needs_you(data, NOW) if n.key == "look:4f1c"))[0],
                          ["dismiss"])
 
+    def test_a_download_being_imported_is_not_retried(self):
+        downloads = Path(tempfile.mkdtemp(prefix="keeper-downloads-"))
+        self.addCleanup(shutil.rmtree, downloads, True)
+        (downloads / "Film.2020").mkdir()  # moved back, and the keeper started a new import before the retry
+        st = json.loads(web.STATE_FILE.read_text())
+        st["pyload"]["Film.2020"] = {"app": "Radarr", "command": 9, "posted": NOW}
+        web.STATE_FILE.write_text(json.dumps(st))
+        with mock.patch.object(keeper, "DOWNLOADS", downloads):
+            rid = web.ask("retry", "look:Film.2020")
+            data = self.loop_once()
+        self.assertIn("importing it right now", self.answer(rid)["message"])
+        self.assertEqual(data["pyload"]["Film.2020"]["command"], 9)
+        self.assertEqual(cli.actions(data, next(n for n in web.needs_you(data, NOW) if n.key == "look:Film.2020"))[0],
+                         ["dismiss"])
+
     def test_answers_nobody_read_go_after_a_day(self):
         old = web.REQUESTS / "old.out"
         web.REQUESTS.mkdir(exist_ok=True)
@@ -285,7 +300,7 @@ class MCP(DataDir):
         return [json.loads(line) for line in out.getvalue().splitlines()]
 
     def test_tools_over_stdio(self):
-        init, tools, status, refused, unknown, bad, parse = self.talk(
+        init, tools, status, refused, unknown, bad, unhashable, parse = self.talk(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -293,7 +308,8 @@ class MCP(DataDir):
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
              "params": {"name": "keeper_show", "arguments": {"id": "look:nope"}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "keeper_set_key"}},
-            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": []})  # falsy, still not an object
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": []},  # falsy, still not an object
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": []}})
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertEqual(names, set(cli.TOOLS))
@@ -303,6 +319,7 @@ class MCP(DataDir):
         self.assertTrue(refused["result"]["isError"])
         self.assertEqual(unknown["error"]["code"], -32602)
         self.assertEqual(bad["error"]["code"], -32602)
+        self.assertEqual(unhashable["error"]["code"], -32602)
         self.assertEqual(parse["error"]["code"], -32700)
 
 
