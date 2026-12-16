@@ -1355,8 +1355,14 @@ def install_cli() -> None:
         web.atomic_write(web.CLI_DIR / name, (here / src).read_text(), 0o755 if name == "keeper" else 0o644)
 
 
+def requests() -> list[Path]:
+    """The waiting requests, oldest first: regular files only, so nothing else in the folder wakes the loop."""
+    return sorted(p for p in web.REQUESTS.glob("*.json")
+                  if not p.name.startswith(".") and not p.is_symlink() and p.is_file())
+
+
 def request_waiting() -> bool:
-    return any(not p.name.startswith(".") for p in web.REQUESTS.glob("*.json"))
+    return bool(requests())
 
 
 def wait(secs: float) -> None:
@@ -1372,6 +1378,8 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
         return True, "ran"
     if action not in ("dismiss", "retry"):
         return False, f"unknown action {action!r}"
+    if DRY_RUN:
+        return False, "this keeper is a dry run (DRY_RUN=1): it saves no state, so there is nothing to change"
     kind, colon, key = need.partition(":")
     looks, kept = state.data["needs_look"], state.data["kept"]
     if kind == "kept" and key in kept:
@@ -1393,6 +1401,8 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
         if _get(look, "kind") in ("still_importing", "error"):  # an import may still run: asking again doubles it
             return False, ("nothing to retry: the keeper already tries it every run. `keeper run` tries now, and "
                            "the entry clears on its own once it works")
+        if source == "torrent" and _get(state.data["torrents"].get(subject), "import"):
+            return False, "Radarr or Sonarr is importing it right now: wait for that import to end, then retry"
         if source == "torrent":
             state.data["torrents"].pop(subject, None)
             done = "this run sorts the torrent again from the start"
@@ -1420,9 +1430,7 @@ def apply_requests(state: State) -> None:
         return
     before = state.data.get("last_run") or 0  # the command waits for a run newer than this one: the one now running
     answers = []
-    for p in sorted(web.REQUESTS.glob("*.json")):
-        if p.name.startswith(".") or p.is_symlink() or not p.is_file():
-            continue
+    for p in requests():
         try:
             req = json.loads(p.read_text())
             ok, message = do_request(state, str(req.get("action")), str(req.get("id") or ""))
@@ -1432,7 +1440,8 @@ def apply_requests(state: State) -> None:
     if answers:
         state.save()  # what was asked is kept even if this run is stopped halfway
     for p, ok, message in answers:
-        web.atomic_write(web.REQUESTS / f"{p.stem}.out", json.dumps({"ok": ok, "message": message, "after": before}),
+        web.atomic_write(web.REQUESTS / f"{p.stem}.out", json.dumps({"ok": ok, "message": message, "after": before,
+                                                                          "dry_run": DRY_RUN}),
                          0o600)
         p.unlink(missing_ok=True)
     for p in web.REQUESTS.glob("*.out"):  # answers nobody read: the command was stopped while it waited

@@ -559,7 +559,8 @@ def needs_you(state: dict, now: float, exists=os.path.lexists) -> list[Need]:
             str(kept.get("name") or key),
             f"Media has no copy of {plural(len(files), 'file')} in it, so nothing was deleted after seeding: "
             f"{', '.join(files[:5])}{more}.",
-            f"In Umbrel's Files app, open Downloads/{short(kept['path'])}, keep what you need and delete the rest.",
+            f"In Umbrel's Files app, open Downloads/{short(kept.get('path') or '')}, keep what you need and delete "
+            "the rest.",
             meta=f"Left in Torrents · {ago(kept.get('ts'), now)}")
     if state.get("jellyfin_all_downloads"):
         needs["jellyfin-library"] = Need(

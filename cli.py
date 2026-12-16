@@ -82,7 +82,7 @@ def exists(path: str) -> bool:
     """Whether a folder the keeper recorded (a path in its container, under /downloads) is still there. On the host
     it is looked for in the Downloads folder Umbrel mounts there; when that cannot be found it counts as there, so
     nothing is left out."""
-    if not ON_HOST or os.path.lexists(web.CONTAINER_DOWNLOADS):
+    if not path or not ON_HOST or os.path.lexists(web.CONTAINER_DOWNLOADS):
         return os.path.lexists(path)
     host = web.DATA.parent.parent.parent / "home" / "Downloads"  # <umbrel>/app-data/<app>/data -> <umbrel>/home
     rel = web.short(path)
@@ -115,6 +115,8 @@ def actions(st: dict, n: web.Need) -> tuple[list[str], str]:
             return ["dismiss"], HINTS["still"].format(id=n.key)
         if rec.get("kind") == "error":
             return ["run"], HINTS["errors"]
+        if source == "torrent" and web._dict(web._dict(st.get("torrents")).get(key)).get("import"):
+            return ["dismiss"], HINTS["still"].format(id=n.key)
         if source in ("torrent", "loose"):
             return ["retry", "dismiss"], HINTS[source].format(id=n.key)
         return ["dismiss"], ""
@@ -203,7 +205,7 @@ def ask(action: str, nid: str = "", timeout: float = WAIT) -> str:
     out.unlink(missing_ok=True)
     if not answer.get("ok"):
         raise Refused(str(answer.get("message")))
-    while (state().get("last_run") or 0) <= (answer.get("after") or 0):
+    while not answer.get("dry_run") and (state().get("last_run") or 0) <= (answer.get("after") or 0):  # dry: no save
         if time.time() >= end:
             raise Refused(f"{answer.get('message')}, but the run had not ended within {int(timeout)} s: "
                           "`keeper status` shows it once it has")
@@ -330,7 +332,8 @@ def mcp(stdin=sys.stdin, stdout=sys.stdout) -> None:
             continue
         if not isinstance(msg, dict) or "id" not in msg:
             continue  # a notification, such as notifications/initialized
-        method, params, mid = msg.get("method"), msg.get("params") or {}, msg["id"]
+        method, mid = msg.get("method"), msg["id"]
+        params = {} if msg.get("params") is None else msg["params"]
         if not isinstance(params, dict):
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "params must be an object"}})
             continue
@@ -351,7 +354,7 @@ def mcp(stdin=sys.stdin, stdout=sys.stdout) -> None:
             if name not in TOOLS:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool {name!r}"}})
                 continue
-            args = params.get("arguments") or {}
+            args = {} if params.get("arguments") is None else params["arguments"]
             if not isinstance(args, dict):
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "arguments must be an object"}})
                 continue

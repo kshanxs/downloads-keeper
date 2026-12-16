@@ -123,6 +123,25 @@ class Requests(DataDir):
         self.assertFalse(self.answer(bad)["ok"])
         self.assertIn("unreadable", self.answer("garbled")["message"])
         self.assertEqual(len(data["needs_look"]), 3)
+        self.assertFalse(keeper.request_waiting())  # the folder left behind does not keep waking the loop
+
+    def test_a_dry_run_changes_nothing_and_answers_at_once(self):
+        with mock.patch.object(keeper, "DRY_RUN", True):
+            dismiss, run = web.ask("dismiss", "look:4f1c"), web.ask("run")
+            self.loop_once()
+        self.assertIn("dry run", self.answer(dismiss)["message"])
+        self.assertTrue(self.answer(run)["dry_run"])  # the command does not wait for a save that never comes
+
+    def test_a_torrent_being_imported_is_not_retried(self):
+        st = json.loads(web.STATE_FILE.read_text())
+        st["torrents"]["4f1c"]["import"] = {"command": 7}
+        web.STATE_FILE.write_text(json.dumps(st))
+        rid = web.ask("retry", "look:4f1c")
+        data = self.loop_once()
+        self.assertIn("importing it right now", self.answer(rid)["message"])
+        self.assertEqual(data["torrents"]["4f1c"]["import"], {"command": 7})
+        self.assertEqual(cli.actions(data, next(n for n in web.needs_you(data, NOW) if n.key == "look:4f1c"))[0],
+                         ["dismiss"])
 
     def test_answers_nobody_read_go_after_a_day(self):
         old = web.REQUESTS / "old.out"
@@ -274,7 +293,7 @@ class MCP(DataDir):
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
              "params": {"name": "keeper_show", "arguments": {"id": "look:nope"}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "keeper_set_key"}},
-            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": [1]})
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": []})  # falsy, still not an object
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertEqual(names, set(cli.TOOLS))
