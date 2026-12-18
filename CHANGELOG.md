@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.7
 
 - **Movies and shows added in qBittorrent with the `radarr` or `tv-sonarr` category reach the library.**
   Once finished, the keeper imports them once through Radarr or Sonarr as a hardlink/copy (never moving,
