@@ -1,10 +1,10 @@
-"""Downloads keeper: sorts movies (Radarr) and TV (Sonarr) out of Transmission and pyLoad, keeps Downloads tidy.
+"""Downloads keeper: sorts movies (Radarr) and TV (Sonarr) out of Transmission, qBittorrent and pyLoad, keeps Downloads tidy.
 
 Runs as an Umbrel app on umbrel_main_network, next to its status and settings page (web.py). Standard
 library only.
 
-Transmission is the movie and TV client (Radarr and Sonarr use it too); qBittorrent is for everything
-else and the keeper never touches its torrents.
+Transmission is the main movie and TV client (Radarr and Sonarr use it too); qBittorrent is for everything
+else, plus movies (CATEGORY) or shows (TV_CATEGORY) added there by hand.
 
 Every tick (default 60 s), after making Media/Movies and Media/TV if they are missing:
   1. Transmission: once a torrent's file list is known, unwanted executables (BLOCKED_FILES) are
@@ -18,23 +18,28 @@ Every tick (default 60 s), after making Media/Movies and Media/TV if they are mi
      whose videos are already in the library is then removed from Transmission. Its data is deleted
      only when every file has a copy in Media (a hardlink, or a regular file with the same name, size and
      bytes up to COMPARE_MAX); otherwise it stays in Torrents/ and the report lists it.
-  2. Loose items at the top of Downloads (pyLoad always saves there: its image forces
+  2. qBittorrent: finished torrents in CATEGORY or TV_CATEGORY whose main videos are not yet hardlinked
+     into Media/ are imported once through Radarr or Sonarr as a hardlink/copy (never "move"), so
+     qBittorrent keeps seeding its files. The keeper never pauses, removes, re-categorises or deletes
+     qBittorrent torrents or their files. Finished uncategorised movies or shows loose in Torrents/
+     are flagged under Needs a look until categorised or in the library.
+  3. Loose items at the top of Downloads (pyLoad always saves there: its image forces
      --storagedir /downloads): once quiet for 30 min, movies and shows are imported (moved) into
      Radarr or Sonarr the same way (state.data["pyload"] keeps each import until it ends), everything
      else (and whatever an import leaves) moves into Files/. Empty folders are removed. An item holding
      symlinks is never imported, one being imported stays put, and one whose import failed stays too
      (part of it may have moved). An item holding a torrent's data or save folder is never touched.
-  3. Hourly: puts drifted app settings back, each app on its own (qBittorrent paths, Radarr root and
-     clients; a check that failed runs again next tick), and, on its own clock, writes the report (the
-     app's own copy, and "Keeper report.md" in Downloads). Only empty folders are deleted.
+  4. Hourly: puts drifted app settings back, each app on its own (qBittorrent paths and categories,
+     Radarr root and clients; a check that failed runs again next tick), and, on its own clock, writes
+     the report (the app's own copy, and "Keeper report.md" in Downloads). Only empty folders are deleted.
 
 A torrent or loose item that fails (an app refusing it, a folder that cannot be read) is listed under
 Needs a look and tried again next tick; the others are still handled.
 
 Each tick also asks every app the page shows whether it answers (check_apps), and every step records what it
 did as an event with a kind and its facts, which the page turns into plain sentences (web.sentence). An entry
-under Needs a look is dropped once what it is about is gone: its torrent left Transmission, or its download
-left the place it was left in (prune_needs).
+under Needs a look is dropped once what it is about is gone: its torrent left Transmission or qBittorrent,
+or its download left the place it was left in (prune_needs).
 
 API keys are looked up again on every tick (web.api_keys), so a key saved on the page works at once.
 
@@ -303,8 +308,8 @@ def pick_match(parsed_title: str, year: int | None, results: list[dict]) -> dict
 class State:
     def __init__(self, path: Path):
         self.path = path
-        empty = {"torrents": {}, "pyload": {}, "events": [], "needs_look": {}, "fixes": [], "problems": {}, "kept": {},
-                 "apps": {}, "qbit_dismissed": {}}
+        empty = {"torrents": {}, "pyload": {}, "qbit": {}, "events": [], "needs_look": {}, "fixes": [], "problems": {},
+                 "kept": {}, "apps": {}, "qbit_dismissed": {}}
         self.data = dict(empty)
         if path.exists():
             try:
@@ -706,11 +711,14 @@ def handle_tv_completion(state: State, t: dict, rec: dict) -> None:
     state.save()
 
 
-def follow_import(state: State, t: dict, rec: dict, app: str, start) -> None:
+def follow_import(state: State, t: dict, rec: dict, app: str, start,
+                  source: str = "torrent", flag_key: str | None = None) -> None:
     """Radarr or Sonarr (`app`) did not import a finished torrent on its own: ask it once (`start()` starts the
     import and returns (job, problems)), then on each later run look at how that import is doing, without
     waiting. An import still running is not a failure: only one that failed or brought nothing in is a try."""
     h, job = t["hash"], rec.get("import")
+    key = flag_key or h
+    what_src = "qBittorrent download" if source == "qbit" else "torrent"
     if job is None:
         job, problems = start()
         if job:
@@ -721,23 +729,23 @@ def follow_import(state: State, t: dict, rec: dict, app: str, start) -> None:
         status, why = import_status(job)
         if status == "running":
             if time.time() - job["posted"] > IMPORT_NOTE:
-                state.flag(h, f"torrent \"{t['name']}\": {app} is still importing it", "still_importing",
-                           name=t["name"], source="torrent", app=app)
+                state.flag(key, f'{what_src} "{t["name"]}": {app} is still importing it', "still_importing",
+                           name=t["name"], source=source, app=app)
             return
         problems = job["problems"] + ([why] if why else [])
         n = imported(job) if status == "completed" else 0
         del rec["import"]  # only now: had Radarr not answered, the next run asks again
     if n:
         what = "movie(s)" if app == "Radarr" else "episode file(s)"
-        finish(state, h, rec, f"imported {n} {what}" + (f" ({'; '.join(problems[:3])})" if problems else ""),
-               app=app, by="keeper", count=n, notes=problems[:3])
+        finish(state, key, rec, f"imported {n} {what}" + (f" ({'; '.join(problems[:3])})" if problems else ""),
+               source=source, app=app, by="keeper", count=n, notes=problems[:3])
         return
     if app == "Radarr":
         rec["status"] = "look"
     rec["tries"] = rec.get("tries", 0) + 1
     why = "; ".join(problems[:3]) or f"{app} imported nothing"
-    state.flag(h, f"torrent \"{t['name']}\": {'TV ' if app == 'Sonarr' else ''}import failed: {why}", "import_failed",
-               name=t["name"], source="torrent", app=app, detail=why)
+    state.flag(key, f'{what_src} "{t["name"]}": {"TV " if app == "Sonarr" else ""}import failed: {why}',
+               "import_failed", name=t["name"], source=source, app=app, detail=why)
     if rec["tries"] >= 3:
         rec["status"] = "done"
 
@@ -841,14 +849,14 @@ def movie_titles(matches) -> list[str]:
     return list(dict.fromkeys(f"{m['title']} ({m['year']})" if m.get("year") else m["title"] for m in matches))
 
 
-def finish(state: State, h: str, rec: dict, how: str, **data) -> None:
+def finish(state: State, h: str, rec: dict, how: str, source: str = "torrent", **data) -> None:
     """A torrent is in the library. `data` says which app imported it (app) and whether it did so on its own
     (by="app") or because the keeper asked (by="keeper")."""
     rec["status"] = "done"
     rec["finished"] = time.time()
     state.unflag(h)
     titles = movie_titles((rec.get("files") or {}).values()) or ([rec["series"]] if rec.get("series") else [])
-    state.event(f"sorted: {rec['name']} - {how}", "imported", name=rec["name"], titles=titles, source="torrent", **data)
+    state.event(f"sorted: {rec['name']} - {how}", "imported", name=rec["name"], titles=titles, source=source, **data)
 
 
 # ----------------------------------------------------------------------------- loose items (pyLoad output) and tidy
@@ -1043,11 +1051,128 @@ def tidy(state: State) -> None:
 QBIT_LOOSE = "qbit "  # Needs you key prefix: a finished qBittorrent movie or show nobody sorts
 
 
+def handle_qbit(state: State) -> None:
+    """Finished qBittorrent torrents in CATEGORY or TV_CATEGORY are imported once via Radarr or Sonarr as a copy
+    (hardlink), so qBittorrent keeps seeding its files. Never pauses, removes, re-categorises or deletes."""
+    if not QBIT:
+        return
+    errors = {}
+    for t in qbit("/torrents/info") or []:
+        h = str(t.get("hash", "")).lower()
+        cat = t.get("category") or ""
+        if not h or cat not in (CATEGORY, TV_CATEGORY) or (t.get("progress") or 0) < 1:
+            continue
+        try:
+            sort_qbit(state, t)
+        except Exception as e:
+            name = t.get("name") or h
+            errors[f"qbit error {h}"] = (
+                f'qBittorrent download "{name}": {type(e).__name__}: {e} (tried again every run)',
+                {"name": name, "source": "qbit", "detail": f"{type(e).__name__}: {e}"})
+    set_errors(state, "qbit error ", errors)
+
+
+def sort_qbit(state: State, t: dict) -> None:
+    seen = state.data["qbit"]
+    h = str(t.get("hash", "")).lower()
+    cat = t.get("category") or ""
+    name = t.get("name") or h
+    content = os.path.normpath(t.get("content_path") or "")
+    save = os.path.normpath(t.get("save_path") or (os.path.dirname(content) if content else TORRENTS_DIR))
+    rec = seen.get(h)
+    if rec and rec.get("status") in ("done", "other"):
+        return
+    if not t.get("content_path") or not os.path.exists(content):
+        return
+    key = f"qbit:{h}"
+    qt = {"hash": h, "name": name, "save_path": save, "content_path": content}
+    if not rec:
+        raw = qbit(f"/torrents/files?hash={h}") or []
+        files = [f for f in raw if isinstance(f, dict) and "name" in f and "size" in f]
+        if not files:
+            return
+        if library_has({"files": files, "save_path": save}):
+            return
+        vids = main_videos(files)
+        c = classify(name, vids)
+        rec = seen[h] = {"name": name, "category": cat, "status": c["kind"], "why": c["why"], "ts": time.time(),
+                         "files": {f: {"movieId": 0, **{k: m[k] for k in ("tmdbId", "title", "year")}}
+                                   for f, m in c["files"].items()}}
+        if c["kind"] == "other":
+            if vids:
+                app = "Sonarr" if c["why"] == "looks like TV" or cat == TV_CATEGORY else "Radarr"
+                if cat == CATEGORY and c["why"] == "looks like TV":
+                    state.event(f'qBittorrent "{name}" has category {cat}, looks like TV; using Sonarr',
+                                "qbit_mismatch", name=name, category=cat, app="Sonarr")
+                rec["status"] = "look"
+                state.flag(key, f'qBittorrent download "{name}": {c["why"]}', "unmatched", name=name,
+                           source="qbit", app=app, detail=c["why"])
+            state.save()
+            return
+        if c["kind"] == "tv":
+            if cat != TV_CATEGORY:
+                state.event(f'qBittorrent "{name}" has category {cat}, looks like TV; using Sonarr',
+                            "qbit_mismatch", name=name, category=cat, app="Sonarr")
+            m = c["series"]
+            try:
+                rec["seriesId"] = ensure_series(m, name)
+            except urllib.error.HTTPError as e:
+                rec["status"] = "other"
+                state.flag(key, f'qBittorrent download "{name}": could not add {m["title"]} to Sonarr ({e.code})',
+                           "add_failed", name=name, source="qbit", app="Sonarr", title=m["title"], code=e.code)
+                state.save()
+                return
+            rec["series"] = m["title"]
+        else:
+            if cat != CATEGORY and c["files"]:
+                state.event(f'qBittorrent "{name}" has category {cat}, looks like a movie; using Radarr',
+                            "qbit_mismatch", name=name, category=cat, app="Radarr")
+            if c["kind"] == "look":
+                state.flag(key, f'qBittorrent download "{name}": {c["why"]}', "unmatched", name=name,
+                           source="qbit", app="Radarr", detail=c["why"])
+            for f, m in c["files"].items():
+                try:
+                    rec["files"][f]["movieId"] = ensure_movie(m, f"{name} {f}")
+                except urllib.error.HTTPError as e:
+                    state.flag(key, f'qBittorrent download "{name}": could not add {m["title"]} to Radarr ({e.code})',
+                               "add_failed", name=name, source="qbit", app="Radarr", title=m["title"], code=e.code)
+                    if len(c["files"]) == 1:
+                        rec["status"] = "look"
+                        state.save()
+                        return
+        state.save()
+    elif "import" not in rec:
+        raw = qbit(f"/torrents/files?hash={h}") or []
+        files = [f for f in raw if isinstance(f, dict) and "name" in f and "size" in f]
+        if files and library_has({"files": files, "save_path": save}):
+            rec["status"] = "done"
+            state.unflag(key)
+            state.save()
+            return
+    if rec.get("status") == "tv":
+        follow_import(state, qt, rec, "Sonarr", lambda: sonarr_import(content, rec["seriesId"], None, "copy"),
+                      source="qbit", flag_key=key)
+        state.save()
+        return
+    if rec.get("status") not in ("movie", "look") or not rec.get("files"):
+        return
+    by_file = {}
+    for f, m in rec["files"].items():
+        if m.get("movieId"):
+            by_file[os.path.join(save, f)] = m["movieId"]
+            by_file[os.path.basename(f)] = m["movieId"]
+    if not by_file:
+        return
+    follow_import(state, qt, rec, "Radarr", lambda: manual_import(content, by_file, None, "copy"),
+                  source="qbit", flag_key=key)
+    state.save()
+
+
 def watch_qbittorrent(state: State) -> None:
     """Flags a finished qBittorrent torrent that holds a movie or episodes, has no category and sits loose in
-    Torrents/, until its videos are in the library (hardlinked) or it leaves qBittorrent. qBittorrent is for
-    everything else, so the keeper never moves or imports its torrents; such a download was added by hand without
-    the Radarr or Sonarr category and neither app will ever pick it up, so Jellyfin never shows it."""
+    Torrents/, until its videos are in the library (hardlinked) or it gets categorised or leaves qBittorrent.
+    Categorised movies and shows (CATEGORY / TV_CATEGORY) are imported by handle_qbit; uncategorised ones stay
+    loose in Torrents/ and are flagged under Needs you."""
     if not QBIT:
         return
     found = set()
@@ -1092,6 +1217,10 @@ def need_subject(key: str, look) -> tuple[str, str]:
         return source, key.removeprefix("torrent error ")
     if source == "loose":
         return source, key.removeprefix("loose error ")
+    if source == "qbit":
+        if key.startswith(QBIT_LOOSE):
+            return source, key.removeprefix(QBIT_LOOSE)
+        return source, key.removeprefix("qbit error ").removeprefix("qbit:")
     return "", ""
 
 
@@ -1119,10 +1248,27 @@ def prune_needs(state: State) -> None:
         files = os.listdir(DOWNLOADS / "Files") if os.path.lexists(DOWNLOADS / "Files") else []
     except OSError:
         files = None
+    need_qbit = QBIT and any(
+        isinstance(look, dict) and look.get("source") == "qbit" and look.get("kind") != "qbit_unsorted"
+        for look in state.data["needs_look"].values()
+    )
+    qbit_hashes = None
+    if need_qbit:
+        try:
+            qbit_hashes = {
+                str(t.get("hash", "")).lower()
+                for t in qbit("/torrents/info") or []
+                if t.get("category") in (CATEGORY, TV_CATEGORY)
+            }
+        except (OSError, RuntimeError, ValueError):
+            qbit_hashes = None
     for key, look in list(state.data["needs_look"].items()):
         source, subject = need_subject(key, look)
         if source == "torrent" and hashes is not None and subject not in hashes:
             where = "Transmission"
+        elif source == "qbit" and _get(look, "kind") != "qbit_unsorted" and qbit_hashes is not None and \
+                subject not in qbit_hashes:
+            where = "qBittorrent"
         elif source == "loose" and files is not None and subject not in state.data["pyload"] and \
                 not any(os.path.lexists(p) for p in loose_places(subject, look, files)):
             where = "Files/" if isinstance(look, dict) and str(look.get("path", "")).startswith("Files/") else "Downloads"
@@ -1172,10 +1318,26 @@ def fix_qbittorrent(state: State) -> list[tuple[str, str, dict]]:
             "category_changed_tmm_enabled": True, "torrent_changed_tmm_enabled": True, "upnp": False}
     bad = {k: v for k, v in want.items() if os.path.normpath(str(prefs.get(k))) != os.path.normpath(str(v))
            if not isinstance(v, bool)} | {k: v for k, v in want.items() if isinstance(v, bool) and prefs.get(k) != v}
-    if not bad:
-        return []
-    qbit("/app/setPreferences", {"json": json.dumps(bad)})
-    return [(f"qBittorrent settings put back: {', '.join(bad)}", "settings", {"app": "qBittorrent", "keys": list(bad)})]
+    fixes = []
+    if bad:
+        qbit("/app/setPreferences", {"json": json.dumps(bad)})
+        fixes.append((f"qBittorrent settings put back: {', '.join(bad)}", "settings",
+                      {"app": "qBittorrent", "keys": list(bad)}))
+    cats = qbit("/torrents/categories") or {}
+    fixed_cats = []
+    for cat, path in ((CATEGORY, MOVIES_DL_DIR), (TV_CATEGORY, TV_DL_DIR)):
+        cur = cats.get(cat) if isinstance(cats, dict) else None
+        if not isinstance(cur, dict):
+            qbit("/torrents/createCategory", {"category": cat, "savePath": path})
+            fixed_cats.append(cat)
+        elif os.path.normpath(str(cur.get("savePath") or "")) != os.path.normpath(path):
+            qbit("/torrents/editCategory", {"category": cat, "savePath": path})
+            fixed_cats.append(cat)
+    if fixed_cats:
+        keys = ["movie_category" if c == CATEGORY else "tv_category" for c in fixed_cats]
+        fixes.append((f"qBittorrent categories put back: {', '.join(fixed_cats)}", "settings",
+                      {"app": "qBittorrent", "keys": keys}))
+    return fixes
 
 
 def fix_transmission(state: State) -> list[tuple[str, str, dict]]:
@@ -1438,8 +1600,8 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
     done = "it stays sorted by hand"
     if key.startswith(QBIT_LOOSE):
         if action == "retry":
-            return False, ("nothing to retry: the keeper never moves qBittorrent's torrents. Import it in Radarr or "
-                           "Sonarr > Wanted > Manual Import, or dismiss it")
+            return False, ("nothing to retry: set its category in qBittorrent to radarr (movies) or tv-sonarr "
+                           "(shows) so the keeper imports it, or dismiss it")
         state.data["qbit_dismissed"][key] = time.time()
         done = "it stays off Needs you while it is in qBittorrent"
     if action == "retry":
@@ -1452,6 +1614,9 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
         if source == "torrent":
             state.data["torrents"].pop(subject, None)
             done = "this run sorts the torrent again from the start"
+        elif source == "qbit":
+            state.data["qbit"].pop(subject, None)
+            done = "this run imports the torrent again from the start"
         elif source == "loose":
             if not os.path.lexists(DOWNLOADS / subject):
                 where = str(_get(look, "path") or "Files/")
@@ -1514,8 +1679,9 @@ def tick(state: State, hourly=()) -> None:
     steps = [("Doing what the keeper command asked", apply_requests),  # before the steps, so a retry runs now
              ("Creating Media/Movies and Media/TV", make_library_roots),  # with or without a Radarr key
              ("Checking the apps", check_apps)]  # the page shows which apps answer, also without a Radarr key
-    keyed = [("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),
-             ("Tidying Downloads", tidy), ("Checking qBittorrent for movies and shows", watch_qbittorrent)]
+    keyed = [("Sorting Transmission torrents", handle_torrents), ("Sorting qBittorrent torrents", handle_qbit),
+             ("Seeding limits", enforce_seed_time), ("Tidying Downloads", tidy),
+             ("Checking qBittorrent for movies and shows", watch_qbittorrent)]
     clear = ("Clearing what is gone", prune_needs)  # after the steps that flag, before the report lists them
     if KEYS["radarr"]:
         problems.pop("Radarr API key", None)

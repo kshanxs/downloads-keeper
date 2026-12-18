@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Movies and shows added in qBittorrent with the `radarr` or `tv-sonarr` category reach the library.**
+  Once finished, the keeper imports them once through Radarr or Sonarr as a hardlink/copy (never moving,
+  pausing, removing, or re-categorising the torrent or its files, so qBittorrent keeps seeding). Unfinished,
+  already-hardlinked, and other-category torrents stay untouched; if the files disagree with the category,
+  the keeper follows what they are and notes it.
+- **qBittorrent categories repaired hourly.** The hourly settings repair ensures `radarr` saves to
+  `Torrents/Movies` and `tv-sonarr` saves to `Torrents/TV`, while keeping qBittorrent disabled in Radarr
+  and Sonarr.
+- **Flowchart and Needs you wording updated.** The flowchart connects `radarr` and `tv-sonarr` qBittorrent
+  downloads to Radarr and Sonarr, keeps other categories dashed as untouched, and tells uncategorised
+  qBittorrent movies and shows to set their category to `radarr` or `tv-sonarr`.
+
 ## 1.0.6
 
 - **Single-page redesign with a live interactive flowchart.** Replaced the four hidden tabs with one page and

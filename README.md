@@ -14,8 +14,10 @@ Prowlarr, Jellyfin and pyLoad when they are installed.
 ## Two torrent clients, two jobs
 
 Transmission is for movies and TV: Radarr and Sonarr use it, and the keeper sorts what you add there by
-hand. qBittorrent, if you have it, is for everything else (programs, games, music) and the keeper never
-touches its torrents, so installers download normally there.
+hand. qBittorrent, if you have it, is for everything else (programs, games, music); if you add a movie or
+show there with the `radarr` or `tv-sonarr` category, the keeper imports it as a hardlink once it finishes
+while leaving qBittorrent's torrent and files untouched to keep seeding. Torrents in qBittorrent with any
+other category (or none) stay untouched, so installers download normally there.
 
 ## Layout
 
@@ -23,8 +25,8 @@ touches its torrents, so installers download normally there.
 Downloads/
 ├── Torrents/              torrent clients save here; anything not a movie or show stays here
 │   ├── _incomplete/       unfinished torrents
-│   ├── Movies/            Transmission movie torrents while they seed (Radarr's folder)
-│   └── TV/                Transmission TV torrents while they seed (Sonarr's folder)
+│   ├── Movies/            movie torrents while they seed (Radarr's folder / qBittorrent radarr category)
+│   └── TV/                TV torrents while they seed (Sonarr's folder / qBittorrent tv-sonarr category)
 ├── Media/
 │   ├── Movies/            Radarr's library (point a Jellyfin movie library here)
 │   └── TV/                Sonarr's library (point a Jellyfin shows library here)
@@ -59,21 +61,27 @@ Downloads/
   stays in Downloads (part of it may already be in the library) and the report lists it. An item holding
   symlinks is never imported, since Radarr and Sonarr would follow them: it moves into `Files/` as it is
   and the report says so. A folder holding a torrent's files, at any depth, is never touched.
-- **Added in qBittorrent:** never touched. Other torrents in Transmission (music, software, unknown)
-  stay where they are.
+- **Added in qBittorrent:** if you set its category to `radarr` (movies, saved in `Torrents/Movies`) or
+  `tv-sonarr` (shows, saved in `Torrents/TV`), once it finishes the keeper asks Radarr or Sonarr to import it
+  as a hardlink (never a move) into `Media/` and tell Jellyfin; if the files actually look like the other type
+  (such as a TV pack in `radarr`), it follows what they are and notes it. The keeper never pauses, removes,
+  re-categorises or deletes qBittorrent torrents or their files, so qBittorrent keeps seeding. Torrents with
+  any other category stay untouched; finished uncategorised movies or shows loose in `Torrents/` are flagged
+  under "Needs you" until you set their category or sort them. Other torrents in Transmission (music,
+  software, unknown) stay where they are.
 
 Anything it cannot match is listed under "Needs you" on the app's page, with why and where to fix it,
 and under "Needs a look" in `Keeper report.md`, as is a torrent or download that an app refused (the
 others are still sorted; it is tried again every minute). Sort it in Radarr → Wanted → Manual Import.
-An entry clears by itself once its torrent is no longer in Transmission or its download is no longer in
-Downloads or `Files/`.
+An entry clears by itself once its torrent is no longer in Transmission or qBittorrent, or its download is
+no longer in Downloads or `Files/`.
 The keeper never deletes your files. It removes only empty folders, and anything left next to an
 imported pyLoad download (an nfo, your notes, photos) moves into `Files/`.
 
 `Media/Movies` and `Media/TV` are created whenever they are missing, before anything else runs. Every
-hour it also puts drifted settings back: qBittorrent and Transmission folders, Transmission's seeding
-ratio, Radarr's and Sonarr's root folders, and Radarr and Sonarr downloading through Transmission
-(qBittorrent disabled there). Each app is checked on its own, so one that does not answer yet (right after
+hour it also puts drifted settings back: qBittorrent folders and `radarr`/`tv-sonarr` categories,
+Transmission folders and seeding ratio, Radarr's and Sonarr's root folders, and Radarr and Sonarr
+downloading through Transmission (qBittorrent disabled there). Each app is checked on its own, so one that does not answer yet (right after
 the Umbrel starts) does not hold up the others, and the check runs again a minute later instead of an hour
 later. The report keeps its own hourly clock. Umbrel's
 media-app set-up can reset these when an app is reinstalled. With Prowlarr it notes once each time an
@@ -96,8 +104,9 @@ jumping straight to **Needs**, **Now**, **Flow**, **Activity**, or **Settings** 
 - **Flow**: a live interactive flowchart from sources (Transmission, qBittorrent, pyLoad, Radarr/Sonarr/Jellyseerr
   requests) through the keeper's checks and staging folders to Jellyfin, plus the hourly repair and report loop.
   Live counts and statuses appear on each box. Selecting a box opens an inspector with rules, active items,
-  and recent events; **Follow an item** highlights an active item's exact path, including the dashed warning
-  path for uncategorized qBittorrent media. The rules and the latest Keeper report sit in drawers underneath.
+  and recent events; **Follow an item** highlights an active item's exact path, including the `radarr`/`tv-sonarr`
+  qBittorrent paths to Radarr/Sonarr and the dashed warning path for uncategorized qBittorrent media. The rules
+  and the latest Keeper report sit in drawers underneath.
 - **Activity**: what it did, grouped by day, with filter chips (`All`, `Imports`, `Needs & errors`, `Seeding`,
   `Settings`) and a `Show 5` / `Show all` toggle. Tap a row for the reason.
 - **Settings**: side-by-side cards for API keys and the Transmission phone login on port 9092.

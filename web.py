@@ -178,6 +178,8 @@ def importing(state: dict, source: str, subject: str) -> bool:
     import is followed and has not failed) right now: retrying it then would ask for a second import."""
     if source == "torrent":
         return bool(_dict(_dict(state.get("torrents")).get(subject)).get("import"))
+    if source == "qbit":
+        return bool(_dict(_dict(state.get("qbit")).get(subject)).get("import"))
     job = _dict(state.get("pyload")).get(subject)
     return source == "loose" and isinstance(job, dict) and bool(job) and "failed" not in job
 
@@ -256,6 +258,7 @@ SETTING_NAMES = {  # Transmission's and qBittorrent's setting names, as the page
     "port-forwarding-enabled": "port forwarding", "upnp": "UPnP", "rename-partial-files": "names for unfinished files",
     "auto_tmm_enabled": "automatic torrent management", "category_changed_tmm_enabled": "automatic torrent management",
     "torrent_changed_tmm_enabled": "automatic torrent management",
+    "movie_category": "movie category", "tv_category": "TV category",
 }
 RESET_WHY = "Umbrel's media set-up can change these when an app is reinstalled. The keeper checks every hour."
 
@@ -328,9 +331,9 @@ def look_reason(kind: str, d: dict) -> tuple[str, str]:
     if kind == "qbit_unsorted":
         return (f"It was added in qBittorrent without the {app} category, so it saved loose in "
                 f"{d.get('path') or 'Torrents/'} and {app} does not know about it. Jellyfin only shows "
-                f"{MEDIA.get(app, 'Media')}, and the keeper never moves qBittorrent's torrents.",
-                f"Import it in {manual} (folder /downloads/Torrents). Next time, add movies and shows in "
-                f"Transmission or through {app}.")
+                f"{MEDIA.get(app, 'Media')}.",
+                f"To sort it, set its category in qBittorrent to radarr (movies) or tv-sonarr (shows) and the keeper "
+                f"imports it, or import it by hand in {manual} (folder /downloads/Torrents).")
     if kind == "error":
         return (f"The keeper hit an error with it ({detail or 'no reason given'}). Everything else was still sorted.",
                 "It is tried again every minute. If this stays, check that Radarr and Sonarr answer, or sort it by "
@@ -353,6 +356,10 @@ def _imported(d: dict) -> tuple[str, str]:
     if d.get("source") == "loose":
         return f"Moved {what} from Downloads into {MEDIA[app]} through {app}", \
             "A finished pyLoad download, untouched for 30 minutes."
+    if d.get("source") == "qbit":
+        notes = "; ".join(d.get("notes") or [])
+        return (f"Imported {what} from qBittorrent into {MEDIA[app]} through {app}",
+                "As a hardlink, so qBittorrent keeps seeding its files." + (f" {app} noted: {notes}." if notes else ""))
     if d.get("by") == "app":
         return f"{app} imported {what} into {MEDIA[app]}", \
             "As a hardlink, so the copy that keeps seeding takes no extra space."
@@ -397,6 +404,9 @@ SENTENCES = {  # an event's kind (State.event) -> its data as (what happened, wh
         f"Recognised {d['name']} as {d['title']} and handed it to Sonarr",
         f"It seeds from Torrents/TV until {seeding()}. Sonarr imports the episodes when it finishes."),
     "imported": _imported,
+    "qbit_mismatch": lambda d: (
+        f"Sent qBittorrent download {d['name']} to {d['app']} despite its {d['category']} category",
+        f"It looked like {'a TV show' if d['app'] == 'Sonarr' else 'a movie'}, so the keeper followed what the files are."),
     "seed_stopped": lambda d: (f"Stopped seeding {d['name']}", f"It had seeded for {num(d['days'])} days, the limit."),
     "seed_done": _seed_done,
     "to_files": _to_files,
@@ -455,8 +465,8 @@ FLOW_APPS = {  # every app the keeper asks whether it answers (keeper.app_checks
                         True),
     "pyload": App("pyLoad", "Direct downloads",
                   "Saves to the top of Downloads. The keeper sorts each download after 30 quiet minutes.", False),
-    "qbittorrent": App("qBittorrent", "Other torrents",
-                       "For programs, games and music. The keeper never touches its torrents, only its folders.", False),
+    "qbittorrent": App("qBittorrent", "Other & categorized media",
+                       "For everything else, plus movies (radarr) or shows (tv-sonarr) you add by hand: the keeper hardlinks those into Media/ while qBittorrent keeps seeding.", False),
     "radarr": App("Radarr", "Movies", "Matches each movie and imports it into Media/Movies.", True),
     "sonarr": App("Sonarr", "Shows", "Matches each show and imports its episodes into Media/TV.", True),
     "prowlarr": App("Prowlarr", "Indexers",
@@ -1203,7 +1213,7 @@ SCRIPT = """// Downloads Keeper: interactive live flowchart, inspector, activity
       insp.appendChild(head);
       const sec = el("div", "insp-sec");
       sec.append(el("h4", "", "Pipeline summary"),
-                 el("p", "", "Movies and shows from Transmission or pyLoad go through Radarr and Sonarr into Media/Movies and Media/TV. qBittorrent stays separate; any uncategorized movie or show there is flagged under Needs you."));
+                 el("p", "", "Movies and shows from Transmission, pyLoad, or qBittorrent (radarr/tv-sonarr categories) go through Radarr and Sonarr into Media/Movies and Media/TV. Other qBittorrent categories stay untouched; any uncategorized movie or show there is flagged under Needs you."));
       insp.appendChild(sec);
       if (data.alerts && data.alerts.length) {
         const al = el("div", "insp-sec");
@@ -1579,7 +1589,7 @@ def event_category(entry: list) -> str:
     """Classify an event for Activity filter chips."""
     data = entry[2] if len(entry) > 2 and isinstance(entry[2], dict) else {}
     kind = str(data.get("kind") or "")
-    if kind in ("imported", "movie_added", "show_added"):
+    if kind in ("imported", "movie_added", "show_added", "qbit_mismatch"):
         return "import"
     if kind in ("needs_look", "need_cleared", "check_failed", "unticked", "cli"):
         return "need"
@@ -1621,7 +1631,9 @@ FLOW_EDGES = (
     {"id": "e-top-son", "from": "top_downloads", "to": "sonarr", "kind": "tv", "label": "TV after 30m"},
     {"id": "e-top-files", "from": "top_downloads", "to": "files_dir", "kind": "other", "label": "Other / leftovers"},
     {"id": "e-top-needs", "from": "top_downloads", "to": "needs_node", "kind": "gap", "label": "Symlinks / failed"},
-    {"id": "e-qb-tor", "from": "qbit_check", "to": "torrents_other", "kind": "other", "label": "With category: never moved"},
+    {"id": "e-qb-rad", "from": "qbit_check", "to": "radarr", "kind": "movie", "label": "radarr category (copy)"},
+    {"id": "e-qb-son", "from": "qbit_check", "to": "sonarr", "kind": "tv", "label": "tv-sonarr category (copy)"},
+    {"id": "e-qb-tor", "from": "qbit_check", "to": "torrents_other", "kind": "other", "label": "Other category: untouched"},
     {"id": "e-qb-needs", "from": "qbit_check", "to": "needs_node", "kind": "gap", "label": "No category movie/TV (unsorted)"},
     {"id": "e-rad-tor", "from": "radarr", "to": "torrents_movies", "kind": "movie", "label": "Torrents/Movies"},
     {"id": "e-rad-med", "from": "radarr", "to": "media_movies", "kind": "movie", "label": "ManualImport / hardlink"},
@@ -1636,7 +1648,7 @@ FLOW_EDGES = (
     {"id": "e-mm-jf", "from": "media_movies", "to": "jellyfin", "kind": "movie", "label": "Plays movies"},
     {"id": "e-mt-jf", "from": "media_tv", "to": "jellyfin", "kind": "tv", "label": "Plays shows"},
     {"id": "e-hr-tr", "from": "hourly_repair", "to": "transmission", "kind": "hourly", "label": "Paths & ratio (1h)"},
-    {"id": "e-hr-qb", "from": "hourly_repair", "to": "qbittorrent", "kind": "hourly", "label": "Paths & TMM (1h)"},
+    {"id": "e-hr-qb", "from": "hourly_repair", "to": "qbittorrent", "kind": "hourly", "label": "Paths, categories & TMM (1h)"},
     {"id": "e-hr-rad", "from": "hourly_repair", "to": "radarr", "kind": "hourly", "label": "Client & root (1h)"},
     {"id": "e-hr-son", "from": "hourly_repair", "to": "sonarr", "kind": "hourly", "label": "Client & root (1h)"},
     {"id": "e-hr-jf", "from": "hourly_repair", "to": "jellyfin", "kind": "hourly", "label": "Libraries check (1h)"},
@@ -1660,6 +1672,7 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
     needs = needs_you(state, now)
     torrents = _dict(state.get("torrents"))
     pyload = _dict(state.get("pyload"))
+    qbit_state = _dict(state.get("qbit"))
     looks = _dict(state.get("needs_look"))
     kept = _dict(state.get("kept"))
     space = {k: v for k, v in _dict(state.get("space")).items() if isinstance(v, (int, float))}
@@ -1691,13 +1704,15 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
     tv_torrents = [(h, r) for h, r in active_torrents.items() if r.get("status") == "tv"]
     other_torrents = [(h, r) for h, r in active_torrents.items() if r.get("status") == "other"]
     importing_torrents = [(h, r) for h, r in active_torrents.items() if isinstance(r.get("import"), dict)]
+    active_qbit = {h: r for h, r in qbit_state.items() if isinstance(r, dict)}
+    qbit_importing = [(h, r) for h, r in active_qbit.items() if isinstance(r.get("import"), dict)]
     active_pyload = [(name, j) for name, j in pyload.items() if isinstance(j, dict) and "failed" not in j]
     qbit_looks = [(k, d) for k, d in looks.items() if isinstance(d, dict) and d.get("kind") == "qbit_unsorted"]
     radarr_needs = [n for n in needs if "Radarr" in n.title or "Radarr" in n.fix]
     sonarr_needs = [n for n in needs if "Sonarr" in n.title or "Sonarr" in n.fix]
     unticked_recent = sum(1 for ev in ev_rows if ev["kind"] == "unticked")
-    radarr_importing = [r for _, r in importing_torrents if _dict(r.get("import")).get("app", "Radarr") == "Radarr"]
-    sonarr_importing = [r for _, r in importing_torrents if _dict(r.get("import")).get("app") == "Sonarr"]
+    radarr_importing = [r for _, r in importing_torrents + qbit_importing if _dict(r.get("import")).get("app", "Radarr") == "Radarr"]
+    sonarr_importing = [r for _, r in importing_torrents + qbit_importing if _dict(r.get("import")).get("app") == "Sonarr"]
     radarr_pyload = [(n, j) for n, j in active_pyload if j.get("app", "Radarr") == "Radarr"]
     sonarr_pyload = [(n, j) for n, j in active_pyload if j.get("app") == "Sonarr"]
 
@@ -1753,6 +1768,35 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             "summary": f"{kind} ({app})", "detail": det, "fix": "",
         }
 
+    for h, r in active_qbit.items():
+        st_kind = str(r.get("status") or "")
+        name = str(r.get("name") or h)
+        if st_kind == "other":
+            p = ["qbittorrent", "qbit_check", "torrents_other"]
+            cur, kind = "torrents_other", "qBittorrent other"
+        elif st_kind == "look" or f"qbit:{h}" in looks:
+            app_id = "sonarr" if _dict(looks.get(f"qbit:{h}")).get("app") == "Sonarr" else "radarr"
+            p = ["qbittorrent", "qbit_check", app_id, "needs_node"]
+            cur, kind = "needs_node", "Needs look"
+        elif st_kind == "tv":
+            p = ["qbittorrent", "qbit_check", "sonarr"] + (["media_tv", "jellyfin"] if r.get("import") else [])
+            cur, kind = "sonarr", "qBittorrent TV"
+        elif st_kind == "done":
+            is_tv_item = bool(r.get("series"))
+            p = ["qbittorrent", "qbit_check", "sonarr" if is_tv_item else "radarr",
+                 "media_tv" if is_tv_item else "media_movies", "jellyfin"]
+            cur, kind = "jellyfin", "Imported"
+        else:
+            p = ["qbittorrent", "qbit_check", "radarr"] + (["media_movies", "jellyfin"] if r.get("import") else [])
+            cur, kind = "radarr", "qBittorrent movie"
+        traces[f"qbit:{h}"] = {
+            "id": f"qbit:{h}", "name": name, "kind": kind,
+            "nodes": p, "edges": _edge_ids_for(p), "current": cur,
+            "summary": f"{kind} in qBittorrent",
+            "detail": f"Status: {st_kind}" + (f" · importing via {_dict(r.get('import')).get('app')}" if r.get("import") else ""),
+            "fix": "",
+        }
+
     for key, d in looks.items():
         if not isinstance(d, dict):
             continue
@@ -1769,6 +1813,10 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             mid = "files_dir" if str(d.get("path") or "").startswith("Files/") else app_id
             p = ["pyload", "top_downloads", mid, "needs_node"]
             kind_lbl = f"pyLoad · {lkind}"
+        elif src == "qbit":
+            mid = [app_id] if lkind in ("import_failed", "add_failed", "still_importing") else []
+            p = ["qbittorrent", "qbit_check"] + mid + ["needs_node"]
+            kind_lbl = f"qBittorrent · {lkind}"
         else:
             mid = [app_id] if lkind in ("import_failed", "add_failed", "still_importing") else []
             p = ["transmission", "untick_classify"] + mid + ["needs_node"]
@@ -1830,14 +1878,16 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             "events": recent("imported", "to_files"),
         },
         {
-            "id": "qbittorrent", "stage": "sources", "name": "qBittorrent", "role": "Apps, games, music",
+            "id": "qbittorrent", "stage": "sources", "name": "qBittorrent", "role": "Other & categorized media",
             "status": _node_status_dict(app_status("qbittorrent", state)),
-            "badges": ([{"text": f"{len(qbit_looks)} unsorted", "tone": "warn"}] if qbit_looks else []),
+            "badges": ([{"text": f"{len(active_qbit)} tracked", "tone": "accent"}] if active_qbit else [])
+            + ([{"text": f"{len(qbit_looks)} unsorted", "tone": "warn"}] if qbit_looks else []),
             "summary": FLOW_APPS["qbittorrent"].use,
-            "thresholds": ["Keeper never moves qBittorrent torrents", "Categories stay untouched"],
-            "items": [{"name": str(d.get("name") or k), "meta": "No category", "trace": f"look:{k}"}
-                      for k, d in qbit_looks[:8]],
-            "events": [],
+            "thresholds": ["radarr/tv-sonarr imported by copy", "Other categories stay untouched"],
+            "items": tr_items(list(active_qbit.items()), "qbit")
+            + [{"name": str(d.get("name") or k), "meta": "No category", "trace": f"look:{k}"}
+               for k, d in qbit_looks[:8]],
+            "events": recent("imported", "qbit_mismatch"),
         },
         # Column 2: Intake & checks
         {
@@ -1871,11 +1921,12 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             "status": _node_status_dict(Status(f"{plural(len(qbit_looks), 'unsorted item')}", "warn")
                                         if qbit_looks else Status("No unsorted media", "good")),
             "badges": [{"text": f"{len(qbit_looks)} no-category", "tone": "warn" if qbit_looks else "good"}],
-            "summary": "Torrents with a category stay untouched. Finished movies or shows with no category sit loose in Torrents/ and are flagged under Needs you because the keeper never moves qBittorrent downloads.",
-            "thresholds": ["Checks finished torrents (progress = 1)", "Flags kind: qbit_unsorted"],
-            "items": [{"name": str(d.get("name") or k), "meta": str(d.get("app") or ""), "trace": f"look:{k}"}
-                      for k, d in qbit_looks[:8]],
-            "events": recent("needs_look"),
+            "summary": "Finished torrents in radarr or tv-sonarr are hardlinked into Media/ through Radarr or Sonarr while qBittorrent keeps seeding. Other categories stay untouched. Finished movies or shows with no category sit loose in Torrents/ and are flagged under Needs you.",
+            "thresholds": ["Imports radarr/tv-sonarr by copy", "Never pauses, moves or removes qBit torrents", "Flags kind: qbit_unsorted"],
+            "items": tr_items(list(active_qbit.items()), "qbit")
+            + [{"name": str(d.get("name") or k), "meta": str(d.get("app") or ""), "trace": f"look:{k}"}
+               for k, d in qbit_looks[:8]],
+            "events": recent("needs_look", "qbit_mismatch"),
         },
         # Column 3: Keeper & arrs
         {
@@ -1888,6 +1939,8 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             "thresholds": [f"{plural(round(RADARR_GRACE / 60), 'minute')} grace", f"Stall warning > {round(IMPORT_NOTE / 60)}m"],
             "items": [{"name": str(r.get("name") or h), "meta": "Importing", "trace": f"torrent:{h}"}
                       for h, r in importing_torrents if _dict(r.get("import")).get("app", "Radarr") == "Radarr"]
+            + [{"name": str(r.get("name") or h), "meta": "qBittorrent", "trace": f"qbit:{h}"}
+               for h, r in qbit_importing if _dict(r.get("import")).get("app", "Radarr") == "Radarr"]
             + [{"name": n, "meta": "pyLoad", "trace": f"pyload:{n}"} for n, _ in radarr_pyload],
             "events": recent("imported", "movie_added", app="Radarr"),
         },
@@ -1901,6 +1954,8 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             "thresholds": [f"{plural(round(RADARR_GRACE / 60), 'minute')} grace", f"Stall warning > {round(IMPORT_NOTE / 60)}m"],
             "items": [{"name": str(r.get("name") or h), "meta": "Importing", "trace": f"torrent:{h}"}
                       for h, r in importing_torrents if _dict(r.get("import")).get("app") == "Sonarr"]
+            + [{"name": str(r.get("name") or h), "meta": "qBittorrent", "trace": f"qbit:{h}"}
+               for h, r in qbit_importing if _dict(r.get("import")).get("app") == "Sonarr"]
             + [{"name": n, "meta": "pyLoad", "trace": f"pyload:{n}"} for n, _ in sonarr_pyload],
             "events": recent("imported", "show_added", app="Sonarr"),
         },
@@ -1944,7 +1999,7 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             "badges": ([{"text": human(space["Torrents"]), "tone": "off"}] if "Torrents" in space else [])
             + ([{"text": f"{len(other_torrents)} other", "tone": "off"}] if other_torrents else [])
             + ([{"text": f"{len(qbit_looks)} loose qBit", "tone": "warn"}] if qbit_looks else []),
-            "summary": "Holds non-media Transmission torrents, categorized qBittorrent torrents (Torrents/<category>/), and any uncategorized qBittorrent downloads.",
+            "summary": "Holds non-media Transmission torrents, other-category qBittorrent torrents (untouched), and any uncategorized qBittorrent downloads.",
             "thresholds": ["Skipped by tidy()", "Never moved by keeper"],
             "items": tr_items(other_torrents) + [
                 {"name": str(d.get("name") or k), "meta": "qBit no category", "trace": f"look:{k}"}
@@ -1992,7 +2047,7 @@ def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: flo
             "badges": ([{"text": f"Last fix {ago(fixes[-1][0], now)}", "tone": "good"}] if fixes else [])
             + ([{"text": "FlareSolverr proxy", "tone": "warn"}] if state.get("indexer_proxy") else [])
             + ([{"text": "Jellyfin lib warning", "tone": "bad"}] if state.get("jellyfin_all_downloads") else []),
-            "summary": "Restores drifted Transmission/qBittorrent paths & ratios, Radarr/Sonarr download clients & root folders, checks Prowlarr for FlareSolverr, and checks Jellyfin libraries.",
+            "summary": "Restores drifted Transmission/qBittorrent paths, categories & ratios, Radarr/Sonarr download clients & root folders, checks Prowlarr for FlareSolverr, and checks Jellyfin libraries.",
             "thresholds": ["Runs every hour (1m retry if app down)", "Enables Transmission, disables qBit in arrs"],
             "items": [{"name": str(t), "meta": ago(ts, now), "trace": ""} for ts, t in fixes[-3:] if isinstance(ts, (int, float))],
             "events": recent("settings", "client", "root_added", "root_removed", "indexer_proxy", "jellyfin_library"),
@@ -2082,7 +2137,7 @@ def render_flow(state: dict, keys: dict[str, tuple[str, str]], user: str, now: f
         '<div class="flow-legend" aria-label="Flow edge legend">'
         '<span class="legend-item"><span class="legend-line movie"></span>Movies (Radarr)</span>'
         '<span class="legend-item"><span class="legend-line tv"></span>TV (Sonarr)</span>'
-        '<span class="legend-item"><span class="legend-line other"></span>Other / qBit category (untouched)</span>'
+        '<span class="legend-item"><span class="legend-line other"></span>Other / untouched category</span>'
         '<span class="legend-item"><span class="legend-line gap"></span>Unsorted / Needs you</span>'
         '<span class="legend-item"><span class="legend-line hourly"></span>Hourly loop</span>'
         '</div>'
@@ -2095,8 +2150,8 @@ def render_flow(state: dict, keys: dict[str, tuple[str, str]], user: str, now: f
         '<div class="insp-head"><div><h3>Inspect a step</h3>'
         '<p class="insp-sub">Click, tap, or press Enter on any box in the flowchart.</p></div></div>'
         '<div class="insp-sec"><h4>How it works</h4>'
-        '<p>Movies and shows from Transmission or pyLoad go through Radarr and Sonarr into Media/. '
-        'qBittorrent is never moved; uncategorized movies or shows there are flagged under Needs you.</p></div>'
+        '<p>Movies and shows from Transmission, pyLoad, or qBittorrent (radarr/tv-sonarr) go through Radarr and Sonarr into Media/. '
+        'Other qBittorrent categories stay untouched; uncategorized movies or shows there are flagged under Needs you.</p></div>'
         '</aside>'
         '</div></div>'
     )
@@ -2166,6 +2221,22 @@ def render_now(state: dict, now: float) -> str:
             label, tone = f"Seeding ({'TV' if st == 'tv' else 'Movie'})", "good"
         items.append({"name": str(r.get("name") or h), "label": label, "tone": tone,
                       "meta": ago(r.get("ts"), now), "trace": f"torrent:{h}"})
+
+    for h, r in _dict(state.get("qbit")).items():
+        if not isinstance(r, dict):
+            continue
+        st = str(r.get("status") or "")
+        if st in ("done", "other"):
+            continue
+        imp = r.get("import") if isinstance(r.get("import"), dict) else None
+        if imp:
+            label, tone = f"{imp.get('app') or 'Radarr'} importing (qBittorrent)", "accent"
+        elif st == "look":
+            label, tone = "Needs look (qBittorrent)", "warn"
+        else:
+            label, tone = f"Pending ({'TV' if st == 'tv' else 'Movie'}, qBittorrent)", "good"
+        items.append({"name": str(r.get("name") or h), "label": label, "tone": tone,
+                      "meta": ago(r.get("ts"), now), "trace": f"qbit:{h}"})
 
     for name, j in _dict(state.get("pyload")).items():
         if not isinstance(j, dict) or "failed" in j:
@@ -2323,11 +2394,11 @@ def render_rules() -> str:
         ("Moves the rest into Files/",
          "Anything at the top of Downloads that is not a movie or show, once nothing in it changed for 30 minutes."),
         ("Leaves some things alone",
-         "qBittorrent's torrents, and whatever Radarr or Sonarr fetched themselves, such as Jellyseerr requests."),
+         "qBittorrent torrents outside the radarr and tv-sonarr categories, and whatever Radarr or Sonarr fetched themselves, such as Jellyseerr requests."),
         ("Flags unsorted qBittorrent movies and shows",
-         "Finished qBittorrent downloads with no category that hold movies or episodes sit loose in Torrents/ and show under Needs you."),
+         "Finished qBittorrent downloads with no category that hold movies or episodes sit loose in Torrents/ and show under Needs you until you set their category or sort them."),
         ("Repairs settings every hour",
-         "Download folders, Transmission's seeding ratio, Radarr's and Sonarr's root folders and download clients. "
+         "Download folders, qBittorrent's radarr and tv-sonarr categories, Transmission's seeding ratio, Radarr's and Sonarr's root folders and download clients. "
          "Umbrel's media set-up can reset them when an app is reinstalled."),
         ("Writes Keeper report.md into Downloads every hour",
          "The same summary as this page, for when you browse Downloads in the Files app."),

@@ -241,6 +241,22 @@ class Command(DataDir):
         self.assertEqual(out["torrent"]["status"], "look")
         self.assertEqual(cli.run_command("show", {"id": "look:Film.2020"})["import"]["failed"], "no movie")
 
+    def test_qbit_categorized_need_can_be_retried_and_shown(self):
+        st = json.loads(web.STATE_FILE.read_text())
+        st["needs_look"]["qbit:qh1"] = {"text": "", "kind": "import_failed", "ts": NOW - 30, "name": "Qbit.2024",
+                                       "source": "qbit", "app": "Radarr", "detail": "Radarr said no"}
+        st["qbit"] = {"qh1": {"name": "Qbit.2024", "status": "look", "tries": 1}}
+        web.STATE_FILE.write_text(json.dumps(st))
+        needs = {n["id"]: n for n in cli.run_command("needs", {})}
+        self.assertEqual(needs["look:qbit:qh1"]["actions"], ["retry", "dismiss"])
+        self.assertEqual(cli.run_command("show", {"id": "look:qbit:qh1"})["qbit"]["status"], "look")
+        self.run_loop()
+        out = cli.run_command("retry", {"id": "look:qbit:qh1", "timeout": 10})
+        self.assertTrue(out["ok"])
+        after = web.read_json(web.STATE_FILE)
+        self.assertNotIn("qh1", after["qbit"])
+        self.assertNotIn("qbit:qh1", after["needs_look"])
+
     def test_set_key_saves_like_settings_and_refuses_a_bad_key(self):
         self.assertIn("saved the Sonarr key", cli.set_key("sonarr", KEY))
         self.assertEqual(json.loads(web.KEYS_FILE.read_text())["sonarr"], KEY)
