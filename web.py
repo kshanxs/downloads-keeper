@@ -325,6 +325,12 @@ def look_reason(kind: str, d: dict) -> tuple[str, str]:
         return (f"{app} began importing it over {plural(round(IMPORT_NOTE / 60), 'minute')} ago and has not finished. "
                 f"{stays} until it does.",
                 f"Usually nothing: this clears when the import ends. If it stays, look in {app} > System > Tasks.")
+    if kind == "qbit_unsorted":
+        return (f"It was added in qBittorrent without the {app} category, so it saved loose in "
+                f"{d.get('path') or 'Torrents/'} and {app} does not know about it. Jellyfin only shows "
+                f"{MEDIA.get(app, 'Media')}, and the keeper never moves qBittorrent's torrents.",
+                f"Import it in {manual} (folder /downloads/Torrents). Next time, add movies and shows in "
+                f"Transmission or through {app}.")
     if kind == "error":
         return (f"The keeper hit an error with it ({detail or 'no reason given'}). Everything else was still sorted.",
                 "It is tried again every minute. If this stays, check that Radarr and Sonarr answer, or sort it by "
@@ -335,6 +341,7 @@ def look_reason(kind: str, d: dict) -> tuple[str, str]:
 NEED_EVENTS = {  # a State.flag kind -> how the activity list says it appeared; any other kind "Could not sort"
     "still_importing": lambda d: f"Waiting for {d.get('app') or 'Radarr'} to finish importing {d['name']}",
     "error": lambda d: f"Could not handle {d['name']} this run",
+    "qbit_unsorted": lambda d: f"Found {d['name']} in qBittorrent, not sorted into the library",
 }
 
 

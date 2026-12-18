@@ -373,9 +373,10 @@ class Tick(DataDir):
             patch = mock.patch.object(keeper, name, str(web.DATA / name))
             patch.start()
             self.addCleanup(patch.stop)
-        patch = mock.patch.object(keeper, "check_apps")  # asks the real apps over the network
-        patch.start()
-        self.addCleanup(patch.stop)
+        for step in ("check_apps", "watch_qbittorrent"):  # they ask the real apps over the network
+            patch = mock.patch.object(keeper, step)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_without_radarr_key_nothing_runs_and_the_page_says_why(self):
         state = keeper.State(web.STATE_FILE)

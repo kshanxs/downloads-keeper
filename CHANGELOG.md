@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **qBittorrent movies and shows nobody sorts are listed.** A finished qBittorrent torrent with no category
+  that holds a movie or episodes and sits loose in `Torrents/` never reaches Radarr, Sonarr or Jellyfin, since
+  the keeper leaves qBittorrent's torrents alone. It is now listed under Needs you, and in the report, with where
+  to import it, until the library has it or it leaves qBittorrent. Dismissing it keeps it off while it stays.
+
 ## 1.0.5
 
 - **A page you do not have to scroll.** Four tabs: Overview, Activity, How it works and Settings, each
