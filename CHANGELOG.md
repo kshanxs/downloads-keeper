@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.6
 
 - **Single-page redesign with a live interactive flowchart.** Replaced the four hidden tabs with one page and
   a sticky jump bar (`Needs`, `Now`, `Flow`, `Activity`, `Settings`). Needs you collapses to one green line
