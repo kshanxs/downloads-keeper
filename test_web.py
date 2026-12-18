@@ -166,30 +166,46 @@ class Page(unittest.TestCase):
         for part, html_ in web.live_parts(self.STATE, keys, "", 1060).items():  # app.js swaps these in
             self.assertIn(f'<div id="{part}" data-h="{web.digest(html_)}"', out)
 
-    def test_the_page_is_four_tabs_and_opens_on_what_needs_you(self):
-        out = web.page(self.STATE, "", web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), {}, "", 1060, "1.0.5")
+    def test_the_page_is_a_single_flow_of_five_sections_with_sticky_nav(self):
+        out = web.page(self.STATE, "", web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), {}, "", 1060, "1.1.0")
         self.assertEqual(re.findall(r'<section id="([a-z]+)" class="panel"', out),
-                         ["overview", "activity", "how", "settings"])
-        self.assertEqual(re.findall(r'<nav class="tabs".*?</nav>', out, re.S)[0].count("<a "), 4)
-        for tab in ("overview", "activity", "how", "settings"):
-            self.assertIn(f'<a href="#{tab}">', out)
-        self.assertIn("main:not(:has(:target)) #overview { display: block; }", out)  # no address: the Overview
-        self.assertIn('action="settings#settings"', out)  # a refused form opens on Settings, with its errors
-        overview = out.split('<section id="overview"')[1].split("</section>")[0]
-        self.assertLess(overview.index('id="needs"'), overview.index('id="live-apps"'))  # a phone reads Needs you first
-        self.assertIn('href="#needs"', out)  # the headline still leads there
+                         ["needs", "now", "flow", "activity", "settings"])
+        nav = re.findall(r'<nav class="tabs".*?</nav>', out, re.S)[0]
+        self.assertEqual(nav.count("<a "), 5)
+        for sec in ("needs", "now", "flow", "activity", "settings"):
+            self.assertIn(f'<a href="#{sec}">', nav)
+        self.assertIn('action="settings#settings"', out)
+        self.assertIn('href="#needs"', out)
+        self.assertEqual(out.count("<script"), 1)
+        self.assertIn('<script src="app.js" defer></script>', out)
+        self.assertIn('<div class="top-band">', out)
+        calm = web.page({"last_run": 1000}, "", web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), {}, "", 1060, "1.1.0")
+        self.assertIn('<div class="top-band is-calm">', calm)
 
-    def test_the_overview_shows_every_app_as_a_tile_and_the_latest_events(self):
+    def test_now_shows_active_pipeline_storage_and_grouped_app_pills(self):
         keys = web.api_keys({}, {"FOUND_RADARR_KEY": KEY})
-        tiles = web.render_apps(self.STATE, keys, "", 1060)
-        self.assertEqual(len(re.findall(r'<li class="tile', tiles)), 11)  # every box with a status: not Media
-        self.assertIn('<li class="tile bad" title="Matches each show and imports its episodes into Media/TV.">'
-                      '<span class="name">Sonarr</span>', tiles)
-        latest = web.render_latest(self.STATE, 1060)
-        self.assertEqual(latest.count("<li>"), 2)
-        self.assertIn("Recognised Dune.2021 as Dune (2021) and handed it to Radarr", latest)
-        many = {"events": [[1000 - i, f"e{i}"] for i in range(20)]}
-        self.assertEqual(web.render_latest(many, 1060).count("<li>"), web.LATEST)
+        apps = web.render_apps(self.STATE, keys, "", 1060)
+        self.assertEqual(len(re.findall(r'class="app-pill ', apps)), 10)
+        self.assertIn('class="app-pill bad" data-node="sonarr"', apps)
+        self.assertIn('data-node="qbittorrent"', apps)
+        rich = {
+            "last_run": 1000,
+            "torrents": {"a1": {"name": "Movie.2024", "status": "movie", "ts": 900,
+                                "import": {"app": "Radarr", "command": 1}}},
+            "pyload": {"Show.S01": {"app": "Sonarr", "posted": 950}},
+            "needs_look": {"qbit h1": {"kind": "qbit_unsorted", "name": "Qbit.Movie.2024", "source": "qbit",
+                                       "app": "Radarr", "ts": 970, "path": "Torrents/Qbit.Movie.2024"}},
+            "space": {"Media": 3 * 1024**4, "Torrents": 2 * 1024**3, "Files": 1024**3},
+            "old_files": 4,
+        }
+        now_html = web.render_now(rich, 1060)
+        self.assertIn('data-count="3"', now_html)
+        self.assertIn("Movie.2024", now_html)
+        self.assertIn("Radarr importing", now_html)
+        self.assertIn("Show.S01", now_html)
+        self.assertIn("Loose in Torrents/ (qBittorrent)", now_html)
+        self.assertIn("4 items in Files/ untouched 90+ days", now_html)
+        self.assertIn("Pipeline idle", web.render_now({}, 1060))
 
     def test_what_stops_the_keeper_is_open_and_the_rest_is_one_line_each(self):
         needs = web.needs_you(self.STATE, 1060)
@@ -202,20 +218,124 @@ class Page(unittest.TestCase):
         out = web.render_activity(self.STATE, 1060)
         dune = out.split("Recognised Dune.2021")[0].rsplit("<li>", 1)[1]
         self.assertTrue(dune.startswith("<details data-k="))
+        self.assertIn('data-cat="import"', dune)
         self.assertIn('<p class="why">It seeds from Torrents/Movies', out)
-        self.assertIn('<div class="line"><time', out)  # an old event has no reason: a plain line
+        self.assertIn('<div class="line" data-cat="import"><time', out)  # an old event has no reason: a plain line
 
-    def test_on_a_phone_each_box_of_the_diagram_is_one_row_with_its_status(self):
-        diagram, rows = web.render_flow(self.STATE, web.api_keys({}, {"FOUND_RADARR_KEY": KEY}), "", 1060).split(
-            '<div class="flow-list">')
-        names = re.findall(r'<span class="name">([^<]*)</span>', diagram)
-        self.assertEqual(re.findall(r'<details data-k="([^"]*)"><summary>', rows), names)
-        self.assertEqual(len(names), 12)
-        sonarr = rows.split('<details data-k="Sonarr">')[1].split("</details>")[0]
-        summary, more = sonarr.split("</summary>")
-        self.assertIn("<span>Unreachable</span>", summary)
-        self.assertIn("Connection refused", more)  # one tap away
-        self.assertIn("Matches each show and imports its episodes into Media/TV.", more)
+    def test_flowchart_renders_all_nodes_live_counts_and_qbit_warning_path(self):
+        keys = web.api_keys({"radarr": KEY}, {"FOUND_SONARR_KEY": KEY})
+        state = {
+            "last_run": 1000,
+            "apps": {"radarr": {"state": "ok"}, "sonarr": {"state": "down", "detail": "Connection refused"},
+                     "qbittorrent": {"state": "ok"}, "transmission": {"state": "ok"},
+                     "pyload": {"state": "ok"}, "jellyfin": {"state": "no_key"}},
+            "torrents": {
+                "h1": {"name": "Movie.2024", "status": "movie", "ts": 900, "import": {"app": "Radarr"}},
+                "h2": {"name": "Grab.2024", "status": "radarr", "ts": 920},
+            },
+            "pyload": {"Show.S01": {"app": "Sonarr", "posted": 950}},
+            "needs_look": {
+                "qbit abc": {"kind": "qbit_unsorted", "name": "Qbit.Film.2024", "source": "qbit", "app": "Radarr",
+                             "ts": 960, "path": "Torrents/Qbit.Film.2024"},
+            },
+            "kept": {"k1": {"name": "Pack", "path": "/downloads/Torrents/Movies/Pack", "ts": 800, "files": ["a.mkv"]}},
+            "space": {"Media": 2 * 1024**4, "Torrents": 100 * 1024**3, "Files": 10 * 1024**3},
+            "old_files": 3,
+            "fixes": [[900, "Put back Transmission"]],
+            "indexer_proxy": True,
+            "jellyfin_all_downloads": True,
+            "events": [[980, "unticked", {"kind": "unticked", "name": "Movie.2024", "files": ["bad.exe"], "count": 1}]],
+        }
+        flow_html = web.render_flow(state, keys, "phone", 1060)
+        self.assertNotIn("flow-list", flow_html)
+        self.assertNotIn(KEY, flow_html)
+        self.assertIn('<svg id="flow-edges"', flow_html)
+        self.assertIn('<aside id="flow-inspector"', flow_html)
+        node_ids = re.findall(r'class="fnode[^"]*" data-node="([^"]+)"', flow_html)
+        expected_nodes = [
+            "jellyseerr", "transmission", "pyload", "qbittorrent",
+            "arr_bypass", "untick_classify", "top_downloads", "qbit_check",
+            "radarr", "sonarr", "needs_node",
+            "torrents_movies", "torrents_tv", "torrents_other", "files_dir",
+            "media_movies", "media_tv", "jellyfin",
+            "hourly_repair", "recyclarr", "hourly_report",
+        ]
+        self.assertEqual(node_ids, expected_nodes)
+        data = web.flow_data(state, keys, "phone", 1060)
+        by_id = {n["id"]: n for n in data["nodes"]}
+        self.assertIn("2 tracked", [b["text"] for b in by_id["transmission"]["badges"]])
+        self.assertIn("1 unticked", [b["text"] for b in by_id["untick_classify"]["badges"]])
+        self.assertIn("1 importing", [b["text"] for b in by_id["radarr"]["badges"]])
+        self.assertIn("1 importing", [b["text"] for b in by_id["sonarr"]["badges"]])
+        self.assertIn("1 no-category", [b["text"] for b in by_id["qbit_check"]["badges"]])
+        self.assertIn("1 loose qBit", [b["text"] for b in by_id["torrents_other"]["badges"]])
+        self.assertIn("1 kept", [b["text"] for b in by_id["torrents_movies"]["badges"]])
+        self.assertIn("3 aged 90d+", [b["text"] for b in by_id["files_dir"]["badges"]])
+        self.assertIn("FlareSolverr proxy", [b["text"] for b in by_id["hourly_repair"]["badges"]])
+        # Honest qBittorrent paths: categorized untouched (other) vs uncategorized warning to Needs you (gap)
+        edges = {(e["from"], e["to"]): e for e in data["edges"]}
+        self.assertEqual(edges[("qbit_check", "torrents_other")]["kind"], "other")
+        self.assertEqual(edges[("qbit_check", "needs_node")]["kind"], "gap")
+        qbit_trace = data["traces"]["look:qbit abc"]
+        self.assertEqual(qbit_trace["nodes"], ["qbittorrent", "qbit_check", "needs_node"])
+        self.assertEqual(qbit_trace["current"], "needs_node")
+        self.assertIn("e-qb-needs", qbit_trace["edges"])
+        # Needs you renders qbit_unsorted with qBittorrent origin and trace button
+        needs_html = web.render_needs(web.needs_you(state, 1060))
+        self.assertIn("Unsorted in Torrents/", needs_html)
+        self.assertIn("qBittorrent · 1 min ago", needs_html)
+        self.assertIn('data-trace="look:qbit abc"', needs_html)
+
+    def test_no_inline_script_or_event_handlers_in_rendered_page(self):
+        keys = web.api_keys({"radarr": KEY}, {"FOUND_SONARR_KEY": KEY})
+        out = web.page(self.STATE, self.REPORT, keys, {"radarr": KEY}, "phone", 1060, "1.1.0")
+        self.assertEqual(out.count("<script"), 1)
+        self.assertIn('<script src="app.js" defer></script>', out)
+        body = out.split("<body>", 1)[1]
+        self.assertNotRegex(body, r"\son[a-z]+\s*=")
+        self.assertNotIn(KEY, out)
+
+    def test_flowchart_live_counts_update_for_empty_and_populated_states(self):
+        keys = web.api_keys({"radarr": KEY}, {"FOUND_SONARR_KEY": KEY})
+        empty = web.flow_data({"last_run": 1000, "apps": {a: {"state": "ok"} for a in web.FLOW_APPS}}, keys, "", 1060)
+        empty_nodes = {n["id"]: n for n in empty["nodes"]}
+        self.assertEqual([b["text"] for b in empty_nodes["needs_node"]["badges"]], ["0 open"])
+        self.assertEqual([b["text"] for b in empty_nodes["radarr"]["badges"]], ["0 importing"])
+        self.assertEqual(empty["traces"], {})
+        rich = web.flow_data({
+            "last_run": 1000,
+            "apps": {a: {"state": "ok"} for a in web.FLOW_APPS},
+            "torrents": {"t1": {"name": "Show.S01", "status": "tv", "ts": 900, "import": {"app": "Sonarr"}}},
+            "pyload": {"Film.2024": {"app": "Radarr", "posted": 950}},
+            "space": {"Media": 5 * 1024**4, "Torrents": 10 * 1024**3, "Files": 2 * 1024**3},
+            "old_files": 2,
+        }, keys, "phone", 1060)
+        rich_nodes = {n["id"]: n for n in rich["nodes"]}
+        self.assertIn("1 seeding", [b["text"] for b in rich_nodes["torrents_tv"]["badges"]])
+        self.assertIn("1 importing", [b["text"] for b in rich_nodes["sonarr"]["badges"]])
+        self.assertIn("1 importing", [b["text"] for b in rich_nodes["radarr"]["badges"]])
+        self.assertIn("Media 5.0 TB", [b["text"] for b in rich_nodes["media_movies"]["badges"]])
+        self.assertIn("2 aged 90d+", [b["text"] for b in rich_nodes["files_dir"]["badges"]])
+        self.assertEqual(set(rich["traces"]), {"torrent:t1", "pyload:Film.2024"})
+
+    def test_qbit_unsorted_path_in_needs_now_and_flowchart(self):
+        state = {
+            "last_run": 1000,
+            "apps": {"qbittorrent": {"state": "ok"}},
+            "needs_look": {
+                "qbit deadbeef": {"kind": "qbit_unsorted", "name": "Movie.2024", "source": "qbit",
+                                  "app": "Radarr", "ts": 940, "path": "Torrents/Movie.2024"},
+            },
+        }
+        need, = web.needs_you(state, 1060)
+        self.assertEqual(need.kind, "qbit_unsorted")
+        self.assertEqual(need.meta, "qBittorrent · 2 min ago")
+        self.assertIn("never moves qBittorrent", need.why)
+        now_html = web.render_now(state, 1060)
+        self.assertIn("Loose in Torrents/ (qBittorrent)", now_html)
+        flow_html = web.render_flow(state, web.api_keys({}, {}), "", 1060)
+        self.assertIn("1 no-category", flow_html)
+        self.assertIn("1 loose qBit", flow_html)
 
     def test_activity_is_grouped_by_day(self):
         now = time.mktime((2026, 12, 15, 12, 0, 0, 0, 0, -1))

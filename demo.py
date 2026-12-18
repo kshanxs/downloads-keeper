@@ -1,10 +1,10 @@
 """The app's page with made-up state, for working on the page: python3 demo.py [port] [--calm]
 
 Serves on 127.0.0.1 only (default port 8765), from a throwaway data folder; nothing here talks to any app.
-The state has a few days of activity, things that need the owner (one of them an import Radarr is still
-running), Sonarr unreachable and qBittorrent not installed. It also holds a need whose torrent has left
-Transmission: the keeper's own prune_needs takes it off before the page is served, as a tick would.
---calm shows the page with every app answering and nothing to do. Not part of the image.
+The state has a few days of activity, things that need the owner (including an import Radarr is still running
+and an unsorted qBittorrent movie in Torrents/), Sonarr unreachable and Jellyfin without a key. It also holds
+a need whose torrent has left Transmission: the keeper's own prune_needs takes it off before the page is
+served, as a tick would. --calm shows the page with every app answering and nothing to do. Not part of the image.
 """
 
 import json
@@ -15,6 +15,10 @@ import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+
+if any(a in ("-h", "--help") for a in sys.argv[1:]):
+    print(__doc__.strip())
+    sys.exit(0)
 
 ROOT = Path(tempfile.mkdtemp(prefix="keeper-demo-"))
 os.environ["DATA_DIR"] = str(ROOT / "data")
@@ -68,17 +72,28 @@ def state(now: float, calm: bool) -> dict:
     if calm:
         return out | {"events": events[5:]}
     apps["sonarr"] = {"state": "down", "detail": "Connection refused"}
-    apps["qbittorrent"] = {"state": "absent", "detail": "not installed"}
     apps["jellyfin"] = {"state": "no_key", "detail": "HTTP 401"}
+    anora = "Anora.2024.1080p.WEB-DL.DDP5.1.H.264"
+    qbit_movie = "Flow.2024.1080p.WEB-DL.DDP5.1.H.264"
+    out["torrents"] = {
+        "4f1c": {"name": wild, "status": "look", "why": "has a year but no movie matched", "ts": now - 2 * H},
+        "a11c": {"name": anora, "status": "movie", "ts": now - 20 * 60, "files": {"Anora.mkv": {"title": "Anora", "year": 2024}}},
+    }
     out["needs_look"] = {
-        "4f1c": {"text": "", "kind": "unmatched", "ts": now - 2 * H, "name": wild, "source": "torrent", "app": "Radarr",
+        "4f1c": {"text": f'torrent "{wild}": has a year but no movie matched', "kind": "unmatched",
+                 "ts": now - 2 * H, "name": wild, "source": "torrent", "app": "Radarr",
                  "detail": "has a year but no movie matched"},
-        nosferatu: {"text": "", "kind": "still_importing", "ts": now - 4 * 60, "name": nosferatu, "source": "loose",
-                    "app": "Radarr"},
-        severance: {"text": "", "kind": "import_failed", "ts": now - 5 * H, "name": severance, "source": "loose",
-                    "app": "Sonarr", "detail": "Sonarr found no importable episodes", "path": f"Files/{severance}"},
-        "77aa": {"text": "", "kind": "unmatched", "ts": now - 2 * D, "name": gladiator, "source": "torrent",
-                 "app": "Radarr", "detail": "has a year but no movie matched"}}  # removed from Transmission since
+        nosferatu: {"text": f'loose download "{nosferatu}": Radarr is still importing it', "kind": "still_importing",
+                    "ts": now - 4 * 60, "name": nosferatu, "source": "loose", "app": "Radarr"},
+        severance: {"text": f'loose download "{severance}": import failed', "kind": "import_failed",
+                    "ts": now - 5 * H, "name": severance, "source": "loose", "app": "Sonarr",
+                    "detail": "Sonarr found no importable episodes", "path": f"Files/{severance}"},
+        "qbit d4e5": {"text": f'qBittorrent download "{qbit_movie}" is not sorted', "kind": "qbit_unsorted",
+                      "ts": now - 45 * 60, "name": qbit_movie, "source": "qbit", "app": "Radarr",
+                      "path": f"Torrents/{qbit_movie}"},
+        "77aa": {"text": f'torrent "{gladiator}": has a year but no movie matched', "kind": "unmatched",
+                 "ts": now - 2 * D, "name": gladiator, "source": "torrent", "app": "Radarr",
+                 "detail": "has a year but no movie matched"}}  # removed from Transmission since
     out["pyload"] = {nosferatu: {"app": "Radarr", "command": 41, "posted": now - 14 * 60, "files": 1, "problems": [],
                                  "titles": ["Nosferatu (2024)"], "look": ""}}
     out["kept"] = {"9a2e": {"name": dune, "path": f"/downloads/Torrents/Movies/{dune}", "ts": now - D - H,

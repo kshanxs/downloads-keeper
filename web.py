@@ -494,6 +494,7 @@ class Need(NamedTuple):
     meta: str = ""  # where it came from and since when
     settings: bool = False  # the fix is under Settings on this page
     key: str = ""  # its id for the `keeper` command: look:<entry>, kept:<hash>, an app, errors or jellyfin-library
+    kind: str = ""  # internal kind for badges and flow tracing (unmatched, qbit_unsorted, kept, app, ...)
 
 
 def _dict(value) -> dict:
@@ -527,20 +528,20 @@ def app_needs(state: dict) -> dict[str, Need]:
         s = rec.get("state")
         if s == "bad_key":
             out[app] = Need(f"{name} refused its API key", "The key saved here, or found in its settings, is wrong.",
-                            where, "bad" if info.required else "warn", settings=True)
+                            where, "bad" if info.required else "warn", settings=True, kind="app")
         elif not info.required:
             continue
         elif s == "no_key":
             stopped = "Nothing is" if app == "radarr" else f"{info.role} are"  # without Radarr's key nothing runs
             out[app] = Need(f"{name} has no API key", f"{stopped} sorted until the keeper has it.", where, "bad",
-                            settings=True)
+                            settings=True, kind="app")
         elif s == "down":
             out[app] = Need(f"{name} is unreachable", f"It did not answer ({rec.get('detail') or 'no reason given'}).",
                             f"Open {name} on your Umbrel and check that it runs. The keeper tries again every minute.",
-                            "bad")
+                            "bad", kind="app")
         elif s == "absent":
             out[app] = Need(f"{name} is not running", f"Umbrel has no running {name} on its network.",
-                            f"Install or start {name} from the Umbrel App Store.", "bad")
+                            f"Install or start {name} from the Umbrel App Store.", "bad", kind="app")
     return out
 
 
@@ -552,20 +553,22 @@ def needs_you(state: dict, now: float, exists=os.path.lexists) -> list[Need]:
     if "Radarr API key" in problems:
         needs.setdefault("radarr", Need("Radarr has no API key", "Nothing is sorted until the keeper has it.",
                                         "Paste it under Settings. Radarr shows it in Settings > General.", "bad",
-                                        settings=True))
+                                        settings=True, kind="app"))
     errors = [f"{step}: {text}" for step, text in problems.items() if step != "Radarr API key"]
     if errors:
         needs["errors"] = Need("The last run did not finish everything", "; ".join(errors),
-                               "The keeper tries again on the next run. Usually an app was restarting.")
+                               "The keeper tries again on the next run. Usually an app was restarting.", kind="errors")
     looks = _dict(state.get("needs_look"))
     for key, look in sorted(looks.items(), key=lambda kv: -_dict(kv[1]).get("ts", 0)):
         if isinstance(look, dict):
-            why, fix = look_reason(str(look.get("kind") or ""), look)
-            source = "pyLoad download" if look.get("source") == "loose" else "Torrent"
+            kind = str(look.get("kind") or "")
+            why, fix = look_reason(kind, look)
+            src = look.get("source")
+            source = "qBittorrent" if src == "qbit" else "pyLoad download" if src == "loose" else "Torrent"
             needs[f"look:{key}"] = Need(str(look.get("name") or look.get("text") or key), why, fix,
-                                        meta=f"{source} · {ago(look.get('ts'), now)}")
+                                        meta=f"{source} · {ago(look.get('ts'), now)}", kind=kind)
         elif isinstance(look, str):  # written by 1.0.x: the text says what it is
-            needs[f"look:{key}"] = Need(look, "", look_reason("", {})[1])
+            needs[f"look:{key}"] = Need(look, "", look_reason("", {})[1], kind="legacy")
     for key, kept in _dict(state.get("kept")).items():
         if not isinstance(kept, dict) or not exists(str(kept.get("path") or "")):
             continue
@@ -577,12 +580,12 @@ def needs_you(state: dict, now: float, exists=os.path.lexists) -> list[Need]:
             f"{', '.join(files[:5])}{more}.",
             f"In Umbrel's Files app, open Downloads/{short(kept.get('path') or '')}, keep what you need and delete "
             "the rest.",
-            meta=f"Left in Torrents · {ago(kept.get('ts'), now)}")
+            meta=f"Left in Torrents · {ago(kept.get('ts'), now)}", kind="kept")
     if state.get("jellyfin_all_downloads"):
         needs["jellyfin-library"] = Need(
             "A Jellyfin library points at all of Downloads",
             "Jellyfin then also lists torrents that still seed and everything in Files/.",
-            "In Jellyfin > Dashboard > Libraries, point it at Media/Movies or Media/TV.")
+            "In Jellyfin > Dashboard > Libraries, point it at Media/Movies or Media/TV.", kind="jellyfin_library")
     return sorted((n._replace(key=k) for k, n in needs.items()), key=lambda n: n.tone != "bad")
 
 
@@ -666,192 +669,882 @@ def markdown(text: str) -> str:
 
 
 CSS = """
-:root { color-scheme: light dark;
-  --bg: #fafafa; --card: #ffffff; --raised: #f4f4f5; --line: rgba(23,23,23,.09); --line-strong: rgba(23,23,23,.18);
-  --fg: #171717; --fg2: #525252; --fg3: #6b6b6b; --accent: #2f6f5e; --on-accent: #ffffff;
-  --accent-line: rgba(47,111,94,.5); --good: #2f9e6a; --warn: #b7791f; --bad: #d93636; --off: #9a9a9a;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; --lift: 0 1px 2px rgba(0,0,0,.05); }
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f6; --surface: #ffffff; --surface-2: #eff1ef; --surface-hover: #e7eae7;
+  --border: rgba(18, 22, 20, .10); --border-strong: rgba(18, 22, 20, .20);
+  --fg: #141715; --fg-muted: #4b524e; --fg-subtle: #6c7570;
+  --accent: #246a58; --accent-soft: rgba(36, 106, 88, .10); --on-accent: #ffffff;
+  --good: #1f8a5b; --good-soft: rgba(31, 138, 91, .11);
+  --warn: #b06d11; --warn-soft: rgba(176, 109, 17, .12);
+  --bad: #c92a2a; --bad-soft: rgba(201, 42, 42, .11);
+  --off: #7c8580;
+  --edge-movie: #246a58; --edge-tv: #2b6cb0; --edge-other: #7c8580;
+  --edge-gap: #b06d11; --edge-hourly: #6c7570;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --r-sm: 6px; --r-md: 10px; --r-lg: 14px;
+  --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 12px rgba(0,0,0,.03);
+}
 @media (prefers-color-scheme: dark) { :root {
-  --bg: #141415; --card: #19191b; --raised: #232325; --line: rgba(237,237,237,.08); --line-strong: rgba(237,237,237,.16);
-  --fg: #ededed; --fg2: #a1a1a6; --fg3: #8b8b91; --accent: #7cc7b1; --on-accent: #10201b;
-  --accent-line: rgba(124,199,177,.5); --good: #4cc38a; --warn: #e0a64a; --bad: #e5484d; --off: #6e6e75; --lift: none; } }
+  --bg: #111312; --surface: #181b19; --surface-2: #222624; --surface-hover: #2a2f2c;
+  --border: rgba(235, 240, 237, .09); --border-strong: rgba(235, 240, 237, .18);
+  --fg: #eef1ef; --fg-muted: #a6afa9; --fg-subtle: #7f8882;
+  --accent: #68c3a8; --accent-soft: rgba(104, 195, 168, .14); --on-accent: #0c1f1a;
+  --good: #43c588; --good-soft: rgba(67, 197, 136, .14);
+  --warn: #e5a542; --warn-soft: rgba(229, 165, 66, .14);
+  --bad: #f05c5c; --bad-soft: rgba(240, 92, 92, .15);
+  --off: #6f7772;
+  --edge-movie: #68c3a8; --edge-tv: #63b3ed; --edge-other: #7f8882;
+  --edge-gap: #e5a542; --edge-hourly: #7f8882;
+  --shadow: none;
+} }
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--sans); }
 a { color: var(--accent); text-underline-offset: 2px; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
-.wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
-.top { background: var(--card); padding: 16px 0 12px; }
-.title { display: flex; align-items: center; gap: 12px; }
-h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 20px; font-weight: 500; line-height: 1.2; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-sm); }
+.wrap { max-width: 1248px; margin: 0 auto; padding: 0 16px; }
+.top { background: var(--surface); padding: 16px 0 12px; border-bottom: 1px solid var(--border); }
+.title { display: flex; align-items: center; gap: 10px; }
+h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 20px; font-weight: 600; line-height: 1.25; }
 h1 .ac { stroke: var(--accent); }
-.version { margin-left: auto; font: 12px/16px var(--mono); color: var(--fg3); }
-.lede { margin: 4px 0 0; max-width: 44rem; font-size: 14px; color: var(--fg2); }
-.state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 16px; margin-top: 10px; }
+.version { margin-left: auto; padding: 2px 8px; font: 12px/16px var(--mono); color: var(--fg-muted);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 99px; }
+.lede { margin: 4px 0 0; max-width: 48rem; font-size: 13px; color: var(--fg-muted); }
+.state { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; margin-top: 10px; }
 .overall { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; }
-.overall .headline { font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
-.overall .detail { color: var(--fg2); }
-.overall a.detail { text-decoration-color: var(--line-strong); }
-.run { margin: 0; font-size: 13px; color: var(--fg3); }
+.overall .headline { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.overall .detail { font-size: 13px; color: var(--fg-muted); }
+.overall a.detail { text-decoration-color: var(--border-strong); }
+.run { margin: 0; font: 12px/1.4 var(--mono); color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
 .dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--off); }
 .overall .dot { align-self: center; width: 10px; height: 10px; margin-right: 2px; }
-.st, .need-h, .empty { display: grid; grid-template-columns: 8px minmax(0, 1fr); column-gap: 8px; align-items: start; }
-.st .dot, .need-h .dot, .empty .dot { margin-top: calc(.75em - 4px); }  /* centred on the first line (line-height 1.5) */
 .dot.good { background: var(--good); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
 .dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--off); }
-/* Tabs without a script: the panel the address names (#activity, or anything inside one, such as #needs) shows,
-   Overview when it names none. A browser without :has shows every panel, one under another. */
-.tabs { position: sticky; top: 0; z-index: 1; background: var(--card); border-bottom: 1px solid var(--line); }
-.tabs .wrap { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
-.tabs a { flex: none; padding: 10px 10px 8px; font-size: 14px; font-weight: 500; color: var(--fg2); text-decoration: none;
-  border-bottom: 2px solid transparent; }
-.tabs a:hover { color: var(--fg); }
-body:not(:has(main :target)) .tabs a[href="#overview"], body:has(#overview:target, #overview :target) .tabs a[href="#overview"],
-body:has(#activity:target, #activity :target) .tabs a[href="#activity"], body:has(#how:target, #how :target) .tabs a[href="#how"],
-body:has(#settings:target, #settings :target) .tabs a[href="#settings"] { color: var(--fg); border-bottom-color: var(--accent); }
-.panel { padding-top: 20px; scroll-margin-top: 48px; }
-@supports selector(:has(*)) {
-  .panel, #needs { scroll-margin-top: 100vh; }  /* a tab opens at the top of the page, under the header */
-  .panel:not(:target):not(:has(:target)) { display: none; }
-  main:not(:has(:target)) #overview { display: block; }
-}
-.cols { display: grid; gap: 24px; }
-h2 { margin: 0; font-size: 16px; font-weight: 500; }
-h2.next { margin-top: 24px; }
-.sub { margin: 2px 0 12px; font-size: 14px; color: var(--fg2); }
-.tiles, .latest { list-style: none; margin: 0; padding: 0; }
-.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 6px; }
-.tile { display: grid; gap: 2px; padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
-.tile.bad { border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
-.tile .name { font-size: 14px; }
-.tile .st { margin: 0; font-size: 12px; color: var(--fg2); }
-.latest span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
-  overflow-wrap: anywhere; }
-.latest li { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; padding: 6px 0; font-size: 14px;
-  border-bottom: 1px solid var(--line); }
-.latest time { font-size: 12px; line-height: 21px; color: var(--fg3); }
-.more-link { margin: 8px 0 0; font-size: 14px; }
-.flow, .nodes, .folders, .needs, .events, .rules, .rows { list-style: none; margin: 0; padding: 0; }
-.flow { display: none; }  /* the diagram, on a wide screen; a narrow one gets .flow-list */
-.stage { position: relative; min-width: 0; }
-.stage-h { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--fg2); }
-.stage:not(:last-child)::after { content: "\\2192"; position: absolute; right: -16px; top: 50%; transform: translate(50%, -50%);
-  font-size: 18px; line-height: 24px; color: var(--fg3); }
-.nodes { display: grid; gap: 8px; }
-.node { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; box-shadow: var(--lift); }
-.node-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
-.name { font-weight: 500; }
-.role { font-size: 13px; color: var(--fg3); }
-.st { margin: 4px 0 0; font-size: 13px; }
-.st .muted { grid-column: 2; color: var(--fg3); overflow-wrap: anywhere; }
-.use { margin: 6px 0 0; font-size: 13px; line-height: 1.45; color: var(--fg2); }
-.node.keeper { border-color: var(--accent-line); }
-.node.keeper .role { color: var(--accent); }
-.folders { display: grid; gap: 10px; margin-top: 10px; }
-.folders li { display: grid; gap: 2px; font-size: 13px; color: var(--fg2); }
-.folder { justify-self: start; position: relative; margin-top: 5px; padding: 1px 8px; font: 12px/18px var(--mono);
-  color: var(--fg); background: var(--raised); border: 1px solid var(--line-strong); border-radius: 0 6px 6px 6px; }
-.folder::before { content: ""; position: absolute; left: -1px; top: -6px; width: 18px; height: 6px; background: var(--raised);
-  border: 1px solid var(--line-strong); border-bottom: 0; border-radius: 4px 4px 0 0; }
-.sizes { margin: 10px 0 0; font: 12px/16px var(--mono); color: var(--fg3); font-variant-numeric: tabular-nums; }
-.flow-list .stage-h { margin-top: 16px; }
-.flow-list .stage-h:first-child { margin-top: 0; }
-.rows { background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--lift); }
-.rows > li + li { border-top: 1px solid var(--line); }
-.rows summary { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: baseline; gap: 0 12px;
-  min-height: 44px; padding: 11px 16px 11px 14px; cursor: pointer; list-style: none; }
-.rows summary::-webkit-details-marker { display: none; }
-.rows summary::before { content: ""; align-self: center; width: 6px; height: 6px; margin-left: -2px;
-  border-right: 1.5px solid var(--fg3); border-bottom: 1.5px solid var(--fg3); transform: rotate(-45deg);
-  transition: transform .15s cubic-bezier(.22,1,.36,1); }
-.rows details[open] summary::before { transform: rotate(45deg); }
-.who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; }
-.rows summary .st { margin: 0; max-width: 11rem; }
-.more { padding: 0 16px 12px 34px; }
-.more .use { margin: 0; }
-.more .muted { margin: 0 0 4px; font-size: 13px; color: var(--fg3); overflow-wrap: anywhere; }
+.tabs { position: sticky; top: 0; z-index: 20; background: var(--surface); border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow); }
+.tabs .wrap { display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.tabs .wrap::-webkit-scrollbar { display: none; }
+.tabs a { flex: none; display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 8px 10px;
+  font-size: 13px; font-weight: 600; color: var(--fg-muted); text-decoration: none; border-bottom: 2px solid transparent; }
+.tabs a:hover, .tabs a.is-active { color: var(--fg); }
+.tabs a.is-active { border-bottom-color: var(--accent); }
+.nav-count { padding: 1px 6px; font: 11px/16px var(--mono); font-weight: 600; border-radius: 99px;
+  background: var(--surface-2); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.nav-count[data-tone="bad"] { background: var(--bad-soft); color: var(--bad); }
+.nav-count[data-tone="warn"] { background: var(--warn-soft); color: var(--warn); }
+.nav-count[data-tone="good"] { background: var(--good-soft); color: var(--good); }
+.nav-count[hidden] { display: none; }
+main { padding-top: 20px; padding-bottom: 24px; }
+.panel { scroll-margin-top: 56px; }
+.panel + .panel, .top-band + .panel { margin-top: 28px; }
+.sec-h { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; margin-bottom: 12px; }
+h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.35; }
+.sub { margin: 2px 0 0; font-size: 13px; color: var(--fg-muted); }
+.msg { margin: 0 0 16px; padding: 12px 16px; background: var(--surface); border: 1px solid var(--accent);
+  border-radius: var(--r-md); }
+.msg.error { border-color: var(--bad); background: var(--bad-soft); }
+.top-band { display: grid; gap: 24px; grid-template-columns: minmax(0, 1fr); }
+.top-band .panel + .panel { margin-top: 0; }
+.empty { display: grid; grid-template-columns: 8px minmax(0, 1fr); column-gap: 10px; align-items: center;
+  margin: 0; padding: 11px 14px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--r-md); color: var(--fg-muted); font-size: 13px; }
+.empty.good { background: var(--good-soft); border-color: color-mix(in srgb, var(--good) 28%, transparent); color: var(--fg); }
+.needs, .now-list, .events, .rules, .fnodes, .insp-list { list-style: none; margin: 0; padding: 0; }
 .needs { display: grid; gap: 8px; }
-.need { background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
-.need summary { padding: 10px 14px; cursor: pointer; list-style: none; }
-.need summary::-webkit-details-marker { display: none; }
-.need details[open] summary { padding-bottom: 0; }
-.need-b { padding: 0 14px 10px 30px; }
+.need { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); box-shadow: var(--shadow); }
 .need.bad { border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
-.need h3 { margin: 0; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
-.need .meta { grid-column: 2; font: 12px/16px var(--mono); color: var(--fg3); }
-.why { margin: 2px 0 0; font-size: 14px; color: var(--fg2); overflow-wrap: anywhere; }
-.fix { margin: 6px 0 0; padding: 6px 10px; font-size: 14px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }
-.fix b { font-weight: 500; margin-right: 4px; }
-.empty { margin: 0; padding: 12px 16px; background: var(--card);
-  border: 1px solid var(--line); border-radius: 12px; color: var(--fg2); }
-.day { margin: 16px 0 0; padding-bottom: 4px; font-size: 13px; font-weight: 500; color: var(--fg2); border-bottom: 1px solid var(--line); }
+.need.warn { border-color: color-mix(in srgb, var(--warn) 32%, transparent); }
+.need summary { position: relative; display: grid; grid-template-columns: 8px minmax(0, 1fr) 16px; column-gap: 10px;
+  align-items: start; min-height: 44px; padding: 11px 14px; cursor: pointer; list-style: none; }
+.need summary::-webkit-details-marker { display: none; }
+.need summary .dot { margin-top: 6px; }
+.need summary::after { content: ""; align-self: center; justify-self: end; width: 7px; height: 7px;
+  border-right: 1.5px solid var(--fg-subtle); border-bottom: 1.5px solid var(--fg-subtle);
+  transform: rotate(-45deg); transition: transform .15s ease; }
+.need details[open] summary::after { transform: rotate(45deg); }
+.need-title-wrap { display: grid; gap: 3px; min-width: 0; }
+.need-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.need h3 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.need .meta { font: 12px/1.35 var(--mono); color: var(--fg-subtle); }
+.pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; font-size: 11px; font-weight: 600;
+  line-height: 16px; border-radius: 99px; background: var(--surface-2); color: var(--fg-muted); }
+.pill.good { background: var(--good-soft); color: var(--good); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.accent { background: var(--accent-soft); color: var(--accent); }
+.need-b { padding: 0 14px 12px 32px; display: grid; gap: 8px; }
+.why { margin: 0; font-size: 13px; color: var(--fg-muted); overflow-wrap: anywhere; }
+.fix { margin: 0; padding: 8px 10px; font-size: 13px; background: var(--surface-2); border-radius: var(--r-sm);
+  overflow-wrap: anywhere; }
+.fix b { font-weight: 600; margin-right: 4px; }
+.need-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cli-cmd { padding: 3px 8px; font: 12px/1.4 var(--mono); background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--r-sm); color: var(--fg-muted); overflow-wrap: anywhere; }
+.btn-ghost { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px;
+  padding: 0 12px; font: 13px/1 var(--sans); font-weight: 600; color: var(--accent); background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent); border-radius: var(--r-sm); cursor: pointer; }
+.btn-ghost:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.btn-sm { min-height: 30px; padding: 0 10px; font-size: 12px; }
+.now-grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 14px 16px;
+  box-shadow: var(--shadow); }
+.card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.card-h h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.now-list { display: grid; gap: 8px; }
+.now-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px;
+  padding: 8px 10px; background: var(--surface-2); border-radius: var(--r-sm); }
+.now-item-main { display: grid; gap: 2px; min-width: 0; flex: 1 1 180px; }
+.now-item-name { font: 12px/1.35 var(--mono); color: var(--fg); overflow-wrap: anywhere; }
+.now-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--fg-muted); }
+.idle-note { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: var(--fg-muted); }
+.storage { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+.storage-bar { display: flex; height: 10px; border-radius: 99px; overflow: hidden; background: var(--surface-2); gap: 2px; }
+.seg-media { background: var(--accent); } .seg-torrents { background: var(--warn); } .seg-files { background: var(--fg-subtle); }
+.storage-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font: 12px/1.35 var(--mono); color: var(--fg-muted);
+  font-variant-numeric: tabular-nums; }
+.storage-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.app-groups { display: grid; gap: 12px; }
+.app-group-label { margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--fg-subtle); }
+.app-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.app-pill { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 6px 11px; font-size: 13px;
+  color: var(--fg); text-decoration: none; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--r-sm); cursor: pointer; transition: background-color .15s ease, border-color .15s ease; }
+.app-pill:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.app-pill.bad { border-color: color-mix(in srgb, var(--bad) 50%, transparent); background: var(--bad-soft); }
+.app-pill.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.app-pill .app-st { font-size: 12px; color: var(--fg-muted); }
+.app-pill .muted { font-size: 12px; color: var(--fg-subtle); }
+/* Flowchart */
+.flow-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+  margin-bottom: 12px; }
+.tracer-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tracer-wrap label { font-size: 13px; font-weight: 600; color: var(--fg-muted); }
+.tracer-wrap select { min-height: 38px; max-width: 100%; padding: 0 10px; font: 13px/1.3 var(--sans); color: var(--fg);
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
+.flow-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 14px; font-size: 12px; color: var(--fg-muted); }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend-line { width: 20px; height: 0; border-top: 2px solid var(--edge-other); display: inline-block; }
+.legend-line.movie { border-color: var(--edge-movie); }
+.legend-line.tv { border-color: var(--edge-tv); }
+.legend-line.other { border-color: var(--edge-other); border-top-style: dashed; }
+.legend-line.gap { border-color: var(--edge-gap); border-top-style: dashed; }
+.legend-line.hourly { border-color: var(--edge-hourly); border-top-style: dotted; }
+.flow-shell { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+.flow-canvas { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg);
+  padding: 16px; box-shadow: var(--shadow); }
+.flow-edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; overflow: visible; }
+.flow-edge { fill: none; stroke: var(--edge-other); stroke-width: 1.75; stroke-linecap: round; opacity: .72;
+  transition: opacity .15s ease, stroke-width .15s ease; }
+.flow-edge[data-kind="movie"] { stroke: var(--edge-movie); }
+.flow-edge[data-kind="tv"] { stroke: var(--edge-tv); }
+.flow-edge[data-kind="other"] { stroke: var(--edge-other); stroke-dasharray: 5 4; }
+.flow-edge[data-kind="gap"] { stroke: var(--edge-gap); stroke-dasharray: 5 4; }
+.flow-edge[data-kind="hourly"] { stroke: var(--edge-hourly); stroke-dasharray: 2 4; opacity: .35; }
+.flow-edge.is-dim { opacity: .16; }
+.flow-edge.is-active { opacity: 1; stroke-width: 2.75; }
+.flow-grid { position: relative; z-index: 2; list-style: none; margin: 0; padding: 0; display: grid; gap: 18px;
+  grid-template-columns: minmax(0, 1fr); }
+.stage { min-width: 0; display: grid; gap: 8px; align-content: start; }
+.stage-h { margin: 0; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--fg-subtle); }
+.fnodes { display: grid; gap: 8px; }
+.fnode { position: relative; width: 100%; min-height: 48px; padding: 10px 11px; text-align: left; font: inherit;
+  color: var(--fg); background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-md);
+  cursor: pointer; display: grid; gap: 4px; transition: border-color .15s ease, background-color .15s ease, box-shadow .15s ease; }
+.fnode:hover { background: var(--surface-hover); }
+.fnode.keeper { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.fnode.is-warn { border-color: color-mix(in srgb, var(--warn) 55%, transparent); }
+.fnode.is-bad { border-color: color-mix(in srgb, var(--bad) 55%, transparent); }
+.fnode.is-neighbor { border-color: var(--accent); background: var(--surface-2); }
+.fnode.is-selected, .fnode.is-traced { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft);
+  background: var(--surface-2); }
+.fnode.is-current { animation: pulse-node 1.8s ease-in-out infinite; }
+@keyframes pulse-node {
+  0%, 100% { box-shadow: 0 0 0 2px var(--accent-soft); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 28%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) { .fnode.is-current { animation: none; } }
+.fnode-h { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 6px; }
+.fnode-name { font-size: 13px; font-weight: 600; line-height: 1.3; }
+.fnode-role { font-size: 11px; color: var(--fg-subtle); }
+.fnode-st { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12px; color: var(--fg-muted); }
+.fnode-st .muted { color: var(--fg-subtle); overflow-wrap: anywhere; }
+.fnode-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.fbadge { display: inline-flex; align-items: center; padding: 1px 6px; font: 11px/15px var(--mono); border-radius: 4px;
+  background: var(--surface-2); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.fbadge.good { background: var(--good-soft); color: var(--good); }
+.fbadge.warn { background: var(--warn-soft); color: var(--warn); }
+.fbadge.bad { background: var(--bad-soft); color: var(--bad); }
+.fbadge.accent { background: var(--accent-soft); color: var(--accent); }
+.flow-hourly { position: relative; z-index: 2; margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--border-strong);
+  display: grid; gap: 8px; }
+.flow-hourly-grid { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.flow-inspector { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg);
+  padding: 16px; box-shadow: var(--shadow); display: grid; gap: 12px; }
+.insp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.insp-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.insp-sub { margin: 2px 0 0; font-size: 12px; color: var(--fg-subtle); }
+.insp-sec h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--fg-subtle); }
+.insp-sec p { margin: 0; font-size: 13px; color: var(--fg-muted); }
+.insp-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.insp-chip { display: inline-flex; align-items: center; min-height: 28px; padding: 2px 8px; font: 12px/1.3 var(--mono);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-sm); color: var(--fg); }
+.insp-chip-btn { cursor: pointer; }
+.insp-chip-btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.insp-list { display: grid; gap: 6px; }
+.insp-list li { padding: 7px 9px; background: var(--surface-2); border-radius: var(--r-sm); font-size: 12px;
+  overflow-wrap: anywhere; }
+.insp-trace-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.trace-step { padding: 3px 8px; border-radius: var(--r-sm); background: var(--surface-2); border: 1px solid var(--border); }
+.trace-step.is-end { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; color: var(--accent); }
+.flow-docs { display: grid; gap: 12px; margin-top: 16px; grid-template-columns: minmax(0, 1fr); }
+details.drawer, details.report { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md);
+  box-shadow: var(--shadow); }
+details.drawer summary, details.report summary { position: relative; display: flex; align-items: center; justify-content: space-between;
+  min-height: 44px; padding: 10px 16px; font-weight: 600; font-size: 14px; cursor: pointer; list-style: none; }
+details.drawer summary::-webkit-details-marker, details.report summary::-webkit-details-marker { display: none; }
+details.drawer summary::after, details.report summary::after { content: ""; width: 7px; height: 7px;
+  border-right: 1.5px solid var(--fg-subtle); border-bottom: 1.5px solid var(--fg-subtle);
+  transform: rotate(-45deg); transition: transform .15s ease; }
+details.drawer[open] summary::after, details.report[open] summary::after { transform: rotate(45deg); }
+.rules { padding: 0 16px 14px; display: grid; gap: 10px 24px; }
+.rules li { display: grid; gap: 2px; font-size: 13px; }
+.rules b { font-weight: 600; }
+.rules span { color: var(--fg-muted); }
+.md { padding: 0 16px 14px; font-size: 13px; overflow-x: auto; }
+.md h3 { margin: 14px 0 4px; font-size: 14px; font-weight: 600; }
+.md p, .md ul { margin: 4px 0; } .md ul { padding-left: 20px; } .md li { overflow-wrap: anywhere; }
+.md table { border-collapse: collapse; width: 100%; }
+.md th, .md td { padding: 5px 10px 5px 0; text-align: left; border-bottom: 1px solid var(--border); }
+/* Activity */
+.activity-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { min-height: 36px; padding: 0 12px; font: 13px/1 var(--sans); font-weight: 600; color: var(--fg-muted);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 99px; cursor: pointer; }
+.chip:hover { background: var(--surface-hover); color: var(--fg); }
+.chip[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.day { margin: 16px 0 4px; padding-bottom: 4px; font-size: 12px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .04em; color: var(--fg-subtle); border-bottom: 1px solid var(--border); }
 .day:first-child { margin-top: 0; }
-.events li { border-bottom: 1px solid var(--line); }
-.events summary, .events .line { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 10px; padding: 6px 0;
-  font-size: 14px; }
+.events { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 0 14px; }
+.events li { border-bottom: 1px solid var(--border); }
+.events li:last-child { border-bottom: 0; }
+.events li[hidden] { display: none; }
+.events summary, .events .line { display: grid; grid-template-columns: 44px minmax(0, 1fr) 16px; gap: 10px; align-items: baseline;
+  min-height: 44px; padding: 10px 0; }
 .events summary { cursor: pointer; list-style: none; }
 .events summary::-webkit-details-marker { display: none; }
-.events summary:hover .what { text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
-.events time { font: 12px/21px var(--mono); color: var(--fg3); font-variant-numeric: tabular-nums; }
-.what { margin: 0; overflow-wrap: anywhere; }
-.events .why { margin: 0 0 8px 54px; font-size: 13px; }
-.rules { display: grid; gap: 10px; }
-.rules li { padding-left: 12px; border-left: 2px solid var(--line-strong); }
-.rules b { display: block; font-weight: 500; }
-.rules b { font-size: 14px; }
-.rules span { color: var(--fg2); font-size: 13px; }
-details.report { margin-top: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
-details.report summary { cursor: pointer; padding: 12px 16px; font-weight: 500; }
-.md { padding: 0 16px 12px; font-size: 14px; overflow-x: auto; }
-.md h3 { margin: 16px 0 4px; font-size: 14px; font-weight: 500; }
-.md p, .md ul { margin: 4px 0; } .md ul { padding-left: 20px; } .md li { overflow-wrap: anywhere; }
-.md table { border-collapse: collapse; } .md th, .md td { padding: 4px 12px 4px 0; text-align: left; border-bottom: 1px solid var(--line); }
-.msg { margin: 16px 0 0; padding: 12px 16px; background: var(--card); border: 1px solid var(--accent-line); border-radius: 12px; }
-.msg.error { border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
-form.settings { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
-fieldset { min-width: 0; margin: 0 0 20px; padding: 0; border: 0; }
-legend { padding: 0; font-weight: 500; }
-.hint { margin: 4px 0 0; font-size: 13px; color: var(--fg2); }
-.field { display: grid; gap: 4px; margin-top: 12px; }
-.field-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
-label { font-weight: 500; }
-.src { font-size: 13px; color: var(--fg2); }
-.src.missing { color: var(--bad); }
-.check { font-size: 13px; font-weight: 400; color: var(--fg2); }
-input[type=text], input[type=password] { width: 100%; height: 40px; padding: 0 12px; font: inherit; font-size: 16px;
-  color: inherit; background: var(--raised); border: 1px solid var(--line-strong); border-radius: 8px; }
-button { height: 40px; padding: 0 20px; font: inherit; font-weight: 500; color: var(--on-accent); background: var(--accent);
-  border: 0; border-radius: 8px; cursor: pointer; transition: background-color .15s cubic-bezier(.22,1,.36,1); }
-button:hover { background: color-mix(in srgb, var(--accent) 86%, var(--fg)); }
-footer { margin: 32px 0 24px; font-size: 13px; color: var(--fg3); }
+.events summary::after { content: ""; align-self: center; justify-self: end; width: 6px; height: 6px;
+  border-right: 1.5px solid var(--fg-subtle); border-bottom: 1.5px solid var(--fg-subtle);
+  transform: rotate(-45deg); transition: transform .15s ease; }
+.events details[open] summary::after { transform: rotate(45deg); }
+.events time { font: 12px/1.35 var(--mono); color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
+.events .what { overflow-wrap: anywhere; font-size: 14px; }
+.events details .why { margin: 0 0 10px 54px; font-size: 13px; color: var(--fg-muted); }
+/* Settings */
+.settings-grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+.settings-card { min-width: 0; margin: 0; padding: 16px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--r-md); box-shadow: var(--shadow); display: grid; gap: 12px; align-content: start; }
+.settings-card legend { float: left; width: 100%; padding: 0; font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+.hint { margin: 0; font-size: 13px; color: var(--fg-muted); }
+.field { display: grid; gap: 5px; }
+.field-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+label { font-weight: 600; font-size: 13px; }
+.src { font-size: 12px; color: var(--fg-muted); }
+.src.missing { color: var(--bad); font-weight: 600; }
+.check { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--fg-muted); }
+.input-row { display: flex; gap: 6px; align-items: center; }
+input[type=text], input[type=password] { width: 100%; min-width: 0; height: 42px; padding: 0 12px; font: inherit; font-size: 16px;
+  color: inherit; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
+.toggle-pw { flex: none; min-height: 42px; padding: 0 12px; font: 12px/1 var(--sans); font-weight: 600; color: var(--fg-muted);
+  background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--r-sm); cursor: pointer; }
+.toggle-pw:hover { background: var(--surface-hover); color: var(--fg); }
+.conn-table { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--surface-2); border-radius: var(--r-sm);
+  overflow: hidden; }
+.conn-table th, .conn-table td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+.conn-table tr:last-child th, .conn-table tr:last-child td { border-bottom: 0; }
+.conn-table th { color: var(--fg-muted); font-weight: 500; width: 40%; }
+.conn-table td { font-family: var(--mono); font-size: 12px; }
+button.primary { height: 42px; padding: 0 20px; justify-self: start; font: inherit; font-weight: 600; color: var(--on-accent);
+  background: var(--accent); border: 0; border-radius: var(--r-sm); cursor: pointer; }
+button.primary:hover { background: color-mix(in srgb, var(--accent) 88%, var(--fg)); }
+footer { margin: 32px 0 24px; font-size: 12px; color: var(--fg-subtle); }
 @media (min-width: 720px) { .wrap { padding: 0 24px; } }
-@media (min-width: 840px) {  /* Needs you beside the apps; the diagram; the rules in two columns */
-  .cols { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 40px; }
-  .flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; }
-  .flow-list { display: none; }
-  .rules { grid-template-columns: 1fr 1fr; column-gap: 32px; }
-  #settings form { max-width: 640px; }
+@media (min-width: 840px) {
+  .flow-docs, .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+}
+@media (min-width: 960px) {
+  .top-band { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 24px; align-items: start; }
+  .top-band.is-calm { grid-template-columns: minmax(0, 1fr); }
+  .top-band.is-calm .now-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .flow-shell { grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; }
+  .flow-inspector { position: sticky; top: 60px; }
+  .flow-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 20px; }
+  .flow-hourly-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 }
 """
 
-SCRIPT = """// Downloads Keeper: every 30 s while the page is visible, fetch the live parts and swap each one that changed.
+SCRIPT = """// Downloads Keeper: interactive live flowchart, inspector, activity filters, and 30s live updates.
 (() => {
+  const ui = { selectedNode: null, tracedItem: null, actFilter: "all", actAll: false };
+  const NS = "http://www.w3.org/2000/svg";
+  const mqDesktop = window.matchMedia("(min-width: 960px)");
+
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+
+  const getFlow = () => {
+    const root = document.getElementById("flow-root");
+    if (!root || !root.dataset.flow) return null;
+    try { return JSON.parse(root.dataset.flow); } catch { return null; }
+  };
+
+  const placeInspector = (nodeBtn) => {
+    const insp = document.getElementById("flow-inspector");
+    const shell = document.getElementById("flow-shell");
+    if (!insp || !shell) return;
+    if (!mqDesktop.matches && nodeBtn && nodeBtn.parentNode) {
+      if (nodeBtn.nextElementSibling !== insp) nodeBtn.after(insp);
+    } else if (insp.parentNode !== shell) {
+      shell.appendChild(insp);
+    }
+  };
+
+  const drawEdges = () => {
+    const data = getFlow();
+    const canvas = document.getElementById("flow-canvas");
+    const svg = document.getElementById("flow-edges");
+    if (!data || !canvas || !svg) return;
+    const box = canvas.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    svg.setAttribute("viewBox", `0 0 ${box.width} ${box.height}`);
+    svg.textContent = "";
+    const defs = document.createElementNS(NS, "defs");
+    const colors = { movie: "var(--edge-movie)", tv: "var(--edge-tv)", other: "var(--edge-other)",
+                     gap: "var(--edge-gap)", hourly: "var(--edge-hourly)" };
+    for (const [k, color] of Object.entries(colors)) {
+      const m = document.createElementNS(NS, "marker");
+      m.setAttribute("id", `arr-${k}`);
+      m.setAttribute("viewBox", "0 0 8 8");
+      m.setAttribute("refX", "7");
+      m.setAttribute("refY", "4");
+      m.setAttribute("markerWidth", "6");
+      m.setAttribute("markerHeight", "6");
+      m.setAttribute("orient", "auto");
+      const p = document.createElementNS(NS, "path");
+      p.setAttribute("d", "M0,1 L7,4 L0,7 Z");
+      p.setAttribute("fill", color);
+      m.appendChild(p);
+      defs.appendChild(m);
+    }
+    svg.appendChild(defs);
+
+    const nodes = new Map();
+    for (const btn of canvas.querySelectorAll(".fnode[data-node]")) {
+      nodes.set(btn.dataset.node, btn.getBoundingClientRect());
+    }
+    const desktop = mqDesktop.matches;
+    const activeNodes = new Set();
+    const activeEdges = new Set();
+    const trace = ui.tracedItem && data.traces ? data.traces[ui.tracedItem] : null;
+    if (trace) {
+      for (const nid of trace.nodes || []) activeNodes.add(nid);
+      for (const eid of trace.edges || []) activeEdges.add(eid);
+    } else if (ui.selectedNode) {
+      activeNodes.add(ui.selectedNode);
+      for (const e of data.edges || []) {
+        if (e.from === ui.selectedNode || e.to === ui.selectedNode) {
+          activeEdges.add(e.id);
+          activeNodes.add(e.from);
+          activeNodes.add(e.to);
+        }
+      }
+    }
+    const hasSelection = Boolean(trace || ui.selectedNode);
+
+    for (const e of data.edges || []) {
+      const r1 = nodes.get(e.from);
+      const r2 = nodes.get(e.to);
+      if (!r1 || !r2) continue;
+      const isAct = activeEdges.has(e.id);
+      if (e.kind === "hourly" && !desktop && !isAct) continue;
+      let d = "";
+      if (desktop) {
+        if (e.kind === "hourly") {
+          const x1 = r1.left + r1.width / 2 - box.left;
+          const y1 = r1.top - box.top;
+          const x2 = r2.left + r2.width / 2 - box.left;
+          const y2 = r2.bottom - box.top;
+          const cy = (y1 + y2) / 2;
+          d = `M${x1},${y1} C${x1},${cy} ${x2},${cy} ${x2},${y2}`;
+        } else if (r2.left > r1.right + 4) {
+          const x1 = r1.right - box.left;
+          const y1 = r1.top + r1.height / 2 - box.top;
+          const x2 = r2.left - box.left;
+          const y2 = r2.top + r2.height / 2 - box.top;
+          const cx = (x1 + x2) / 2;
+          d = `M${x1},${y1} C${cx},${y1} ${cx},${y2} ${x2},${y2}`;
+        } else if (Math.abs(r1.left - r2.left) < 16) {
+          const x1 = r1.right - box.left;
+          const y1 = r1.top + r1.height * 0.65 - box.top;
+          const x2 = r2.right - box.left;
+          const y2 = r2.top + r2.height * 0.35 - box.top;
+          const cx = Math.max(x1, x2) + 18;
+          d = `M${x1},${y1} C${cx},${y1} ${cx},${y2} ${x2},${y2}`;
+        } else {
+          const x1 = r1.left + r1.width * 0.3 - box.left;
+          const y1 = r1.bottom - box.top;
+          const x2 = r2.right - box.left;
+          const y2 = r2.top + r2.height * 0.7 - box.top;
+          d = `M${x1},${y1} C${x1},${Math.max(y1, y2) + 22} ${x2 + 24},${y2} ${x2},${y2}`;
+        }
+      } else {
+        const x1 = r1.left + r1.width / 2 - box.left;
+        const y1 = r1.bottom - box.top;
+        const x2 = r2.left + r2.width / 2 - box.left;
+        const y2 = r2.top - box.top;
+        if (y2 >= y1) {
+          const cy = (y1 + y2) / 2;
+          d = `M${x1},${y1} C${x1},${cy} ${x2},${cy} ${x2},${y2}`;
+        } else {
+          const rx = Math.max(r1.right, r2.right) - box.left + 12;
+          d = `M${r1.right - box.left},${r1.top + r1.height / 2 - box.top} C${rx},${r1.top - box.top} ${rx},${r2.bottom - box.top} ${r2.right - box.left},${r2.top + r2.height / 2 - box.top}`;
+        }
+      }
+      const path = document.createElementNS(NS, "path");
+      path.setAttribute("d", d);
+      path.setAttribute("data-kind", e.kind);
+      path.setAttribute("marker-end", `url(#arr-${e.kind})`);
+      path.classList.add("flow-edge");
+      if (hasSelection) path.classList.add(isAct ? "is-active" : "is-dim");
+      svg.appendChild(path);
+    }
+  };
+
+  const renderInspector = () => {
+    const data = getFlow();
+    const insp = document.getElementById("flow-inspector");
+    const clearBtn = document.getElementById("flow-clear");
+    if (!data || !insp) return;
+    const byId = Object.fromEntries((data.nodes || []).map((n) => [n.id, n]));
+    const trace = ui.tracedItem && data.traces ? data.traces[ui.tracedItem] : null;
+    if (clearBtn) clearBtn.hidden = !(ui.selectedNode || trace);
+
+    for (const btn of document.querySelectorAll(".fnode[data-node]")) {
+      const id = btn.dataset.node;
+      const isSel = !trace && ui.selectedNode === id;
+      const isTr = Boolean(trace && trace.nodes.includes(id));
+      const isCur = Boolean(trace && trace.current === id);
+      const isNbr = Boolean(!trace && ui.selectedNode && (data.edges || []).some(
+        (e) => (e.from === ui.selectedNode && e.to === id) || (e.to === ui.selectedNode && e.from === id)));
+      btn.classList.toggle("is-selected", isSel);
+      btn.classList.toggle("is-traced", isTr);
+      btn.classList.toggle("is-current", isCur);
+      btn.classList.toggle("is-neighbor", isNbr && !isSel);
+      btn.setAttribute("aria-pressed", isSel ? "true" : "false");
+    }
+
+    insp.textContent = "";
+    if (trace) {
+      placeInspector(document.querySelector(`.fnode[data-node="${CSS.escape(trace.current || trace.nodes[trace.nodes.length - 1])}"]`));
+      const head = el("div", "insp-head");
+      const titleWrap = el("div");
+      titleWrap.append(el("h3", "", trace.name), el("p", "insp-sub", trace.summary || "Traced item"));
+      const clear = el("button", "btn-ghost btn-sm", "Clear");
+      clear.type = "button";
+      clear.dataset.flowClear = "1";
+      head.append(titleWrap, clear);
+      insp.appendChild(head);
+
+      const routeSec = el("div", "insp-sec");
+      routeSec.appendChild(el("h4", "", "Route in the keeper"));
+      const steps = el("div", "insp-trace-steps");
+      (trace.nodes || []).forEach((nid, idx) => {
+        if (idx > 0) steps.appendChild(el("span", "", "›"));
+        const node = byId[nid];
+        const b = el("button", "trace-step insp-chip-btn" + (nid === trace.current ? " is-end" : ""), node ? node.name : nid);
+        b.type = "button";
+        b.dataset.selectNode = nid;
+        steps.appendChild(b);
+      });
+      routeSec.appendChild(steps);
+      insp.appendChild(routeSec);
+
+      if (trace.detail) {
+        const det = el("div", "insp-sec");
+        det.append(el("h4", "", "Current state"), el("p", "", trace.detail));
+        insp.appendChild(det);
+      }
+      if (trace.fix) {
+        const fix = el("div", "insp-sec");
+        fix.append(el("h4", "", "What to do"), el("p", "", trace.fix));
+        insp.appendChild(fix);
+      }
+      drawEdges();
+      return;
+    }
+
+    const node = ui.selectedNode ? byId[ui.selectedNode] : null;
+    if (!node) {
+      placeInspector(null);
+      const head = el("div", "insp-head");
+      const tw = el("div");
+      tw.append(el("h3", "", "Inspect a step"), el("p", "insp-sub", "Click, tap, or press Enter on any box."));
+      head.appendChild(tw);
+      insp.appendChild(head);
+      const sec = el("div", "insp-sec");
+      sec.append(el("h4", "", "Pipeline summary"),
+                 el("p", "", "Movies and shows from Transmission or pyLoad go through Radarr and Sonarr into Media/Movies and Media/TV. qBittorrent stays separate; any uncategorized movie or show there is flagged under Needs you."));
+      insp.appendChild(sec);
+      if (data.alerts && data.alerts.length) {
+        const al = el("div", "insp-sec");
+        al.appendChild(el("h4", "", "Active flags"));
+        const ul = el("ul", "insp-list");
+        for (const a of data.alerts) ul.appendChild(el("li", "", a));
+        al.appendChild(ul);
+        insp.appendChild(al);
+      }
+      drawEdges();
+      return;
+    }
+
+    const nodeBtn = document.querySelector(`.fnode[data-node="${CSS.escape(node.id)}"]`);
+    placeInspector(nodeBtn);
+
+    const head = el("div", "insp-head");
+    const tw = el("div");
+    tw.append(el("h3", "", node.name), el("p", "insp-sub", node.role));
+    const close = el("button", "btn-ghost btn-sm", "Close");
+    close.type = "button";
+    close.dataset.flowClear = "1";
+    head.append(tw, close);
+    insp.appendChild(head);
+
+    if (node.status) {
+      const st = el("p", "fnode-st");
+      const dotEl = el("span", `dot ${node.status.tone}`);
+      dotEl.setAttribute("aria-hidden", "true");
+      st.append(dotEl, el("span", "", node.status.label));
+      if (node.status.detail) st.appendChild(el("span", "muted", node.status.detail));
+      insp.appendChild(st);
+    }
+
+    const whatSec = el("div", "insp-sec");
+    whatSec.append(el("h4", "", "What happens here"), el("p", "", node.summary));
+    insp.appendChild(whatSec);
+
+    if (node.thresholds && node.thresholds.length) {
+      const th = el("div", "insp-sec");
+      th.appendChild(el("h4", "", "Rules & thresholds"));
+      const chips = el("div", "insp-chips");
+      for (const t of node.thresholds) chips.appendChild(el("span", "insp-chip", t));
+      th.appendChild(chips);
+      insp.appendChild(th);
+    }
+
+    const itemsSec = el("div", "insp-sec");
+    itemsSec.appendChild(el("h4", "", `Current items (${(node.items || []).length})`));
+    if (node.items && node.items.length) {
+      const ul = el("ul", "insp-list");
+      for (const it of node.items) {
+        const li = el("li");
+        const row = el("div", "now-item-meta");
+        row.appendChild(el("strong", "", it.name));
+        if (it.meta) row.appendChild(el("span", "", it.meta));
+        li.appendChild(row);
+        if (it.trace) {
+          const btn = el("button", "btn-ghost btn-sm", "Follow path");
+          btn.type = "button";
+          btn.dataset.trace = it.trace;
+          li.appendChild(btn);
+        }
+        ul.appendChild(li);
+      }
+      itemsSec.appendChild(ul);
+    } else {
+      itemsSec.appendChild(el("p", "", "Nothing sitting at this step right now."));
+    }
+    insp.appendChild(itemsSec);
+
+    if (node.events && node.events.length) {
+      const evSec = el("div", "insp-sec");
+      evSec.appendChild(el("h4", "", "Recent events"));
+      const ul = el("ul", "insp-list");
+      for (const ev of node.events) ul.appendChild(el("li", "", `${ev.time} · ${ev.what}`));
+      evSec.appendChild(ul);
+      insp.appendChild(evSec);
+    }
+
+    const connected = (data.edges || []).filter((e) => e.from === node.id || e.to === node.id);
+    if (connected.length) {
+      const connSec = el("div", "insp-sec");
+      connSec.appendChild(el("h4", "", "Connected paths"));
+      const chips = el("div", "insp-chips");
+      for (const e of connected) {
+        const otherId = e.from === node.id ? e.to : e.from;
+        const other = byId[otherId];
+        const dir = e.from === node.id ? "→" : "←";
+        const b = el("button", "insp-chip insp-chip-btn", `${dir} ${other ? other.name : otherId} (${e.label})`);
+        b.type = "button";
+        b.dataset.selectNode = otherId;
+        chips.appendChild(b);
+      }
+      connSec.appendChild(chips);
+      insp.appendChild(connSec);
+    }
+    drawEdges();
+  };
+
+  const syncTracerSelect = () => {
+    const sel = document.getElementById("flow-tracer");
+    const data = getFlow();
+    if (!sel || !data) return;
+    const prev = ui.tracedItem || "";
+    sel.textContent = "";
+    sel.appendChild(el("option", "", "Choose an active item…"));
+    sel.firstChild.value = "";
+    const entries = Object.entries(data.traces || {});
+    for (const [id, tr] of entries) {
+      const opt = el("option", "", `${tr.name} (${tr.kind || "active"})`);
+      opt.value = id;
+      sel.appendChild(opt);
+    }
+    sel.value = prev && data.traces && data.traces[prev] ? prev : "";
+    if (prev && !sel.value) ui.tracedItem = null;
+  };
+
+  const applyActivityFilter = () => {
+    const wrap = document.getElementById("live-activity");
+    const toggle = document.getElementById("activity-toggle");
+    if (!wrap) return;
+    let shown = 0;
+    const limit = ui.actAll ? Infinity : 5;
+    for (const ol of wrap.querySelectorAll("ol.events")) {
+      let dayVisible = 0;
+      for (const li of ol.children) {
+        const target = li.firstElementChild;
+        const cat = target ? target.dataset.cat || "other" : "other";
+        const match = ui.actFilter === "all" || cat === ui.actFilter;
+        const visible = match && shown < limit;
+        li.hidden = !visible;
+        if (visible) { shown++; dayVisible++; }
+      }
+      const dayH = ol.previousElementSibling;
+      ol.hidden = dayVisible === 0;
+      if (dayH && dayH.classList.contains("day")) dayH.hidden = dayVisible === 0;
+    }
+    if (toggle) {
+      const total = wrap.querySelectorAll("ol.events > li").length;
+      toggle.hidden = total <= 5;
+      toggle.textContent = ui.actAll ? "Show 5" : `Show all ${total}`;
+      toggle.setAttribute("aria-pressed", ui.actAll ? "true" : "false");
+    }
+  };
+
+  const syncNavCounts = () => {
+    const needsLive = document.getElementById("live-needs");
+    const nowLive = document.getElementById("live-now");
+    const band = document.querySelector(".top-band");
+    const needsBadge = document.getElementById("nav-needs-count");
+    const nowBadge = document.getElementById("nav-now-count");
+    const needsMeta = needsLive ? needsLive.querySelector("[data-count]") : null;
+    const nCount = needsMeta ? Number(needsMeta.dataset.count || 0) : 0;
+    const nTone = needsMeta ? needsMeta.dataset.tone || "good" : "good";
+    if (band) band.classList.toggle("is-calm", nCount === 0);
+    if (needsBadge) {
+      needsBadge.textContent = String(nCount);
+      needsBadge.dataset.tone = nTone;
+      needsBadge.hidden = nCount === 0;
+    }
+    const nowMeta = nowLive ? nowLive.querySelector("[data-count]") : null;
+    const mCount = nowMeta ? Number(nowMeta.dataset.count || 0) : 0;
+    if (nowBadge) {
+      nowBadge.textContent = String(mCount);
+      nowBadge.hidden = mCount === 0;
+    }
+  };
+
+  const updateFlowInPlace = (htmlText) => {
+    const curRoot = document.getElementById("flow-root");
+    if (!curRoot) return false;
+    const tpl = document.createElement("template");
+    tpl.innerHTML = htmlText;
+    const nextRoot = tpl.content.getElementById("flow-root");
+    if (!nextRoot) return false;
+    curRoot.dataset.flow = nextRoot.dataset.flow || "";
+    for (const nextBtn of nextRoot.querySelectorAll(".fnode[data-node]")) {
+      const curBtn = curRoot.querySelector(`.fnode[data-node="${CSS.escape(nextBtn.dataset.node)}"]`);
+      if (!curBtn) return false;
+      curBtn.className = nextBtn.className;
+      curBtn.innerHTML = nextBtn.innerHTML;
+    }
+    syncTracerSelect();
+    renderInspector();
+    return true;
+  };
+
   const refresh = () => {
     if (document.hidden) return;
     fetch("live", { cache: "no-store", credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
       .then((parts) => {
         for (const [id, part] of Object.entries(parts || {})) {
-          const el = document.getElementById(id);
-          if (!el || el.dataset.h === part.h || el.contains(document.activeElement)) continue;
-          const seen = new Map([...el.querySelectorAll("details[data-k]")].map((d) => [d.dataset.k, d.open]));
-          el.innerHTML = part.html;
-          el.dataset.h = part.h;
-          for (const d of el.querySelectorAll("details[data-k]")) if (seen.has(d.dataset.k)) d.open = seen.get(d.dataset.k);  // as the owner left them
+          const box = document.getElementById(id);
+          if (!box || box.dataset.h === part.h) continue;
+          if (id === "live-flow" && updateFlowInPlace(part.html)) {
+            box.dataset.h = part.h;
+            continue;
+          }
+          if (box.contains(document.activeElement)) continue;
+          const seen = new Map([...box.querySelectorAll("details[data-k]")].map((d) => [d.dataset.k, d.open]));
+          box.innerHTML = part.html;
+          box.dataset.h = part.h;
+          for (const d of box.querySelectorAll("details[data-k]")) if (seen.has(d.dataset.k)) d.open = seen.get(d.dataset.k);
         }
+        syncNavCounts();
+        applyActivityFilter();
       })
-      .catch(() => {});  // offline, signed out of Umbrel, or the app is restarting: the next refresh tries again
+      .catch(() => {});
   };
+
+  document.addEventListener("click", (ev) => {
+    const fnode = ev.target.closest(".fnode[data-node]");
+    if (fnode) {
+      const id = fnode.dataset.node;
+      ui.tracedItem = null;
+      ui.selectedNode = ui.selectedNode === id ? null : id;
+      syncTracerSelect();
+      renderInspector();
+      return;
+    }
+    const selNode = ev.target.closest("[data-select-node]");
+    if (selNode) {
+      ui.tracedItem = null;
+      ui.selectedNode = selNode.dataset.selectNode;
+      syncTracerSelect();
+      renderInspector();
+      return;
+    }
+    const appLink = ev.target.closest(".app-pill[data-node]");
+    if (appLink) {
+      ev.preventDefault();
+      ui.tracedItem = null;
+      ui.selectedNode = appLink.dataset.node;
+      syncTracerSelect();
+      renderInspector();
+      document.getElementById("flow")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    const traceBtn = ev.target.closest("[data-trace]");
+    if (traceBtn) {
+      ui.tracedItem = traceBtn.dataset.trace;
+      ui.selectedNode = null;
+      syncTracerSelect();
+      renderInspector();
+      document.getElementById("flow")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    if (ev.target.closest("[data-flow-clear]") || ev.target.id === "flow-clear") {
+      ui.selectedNode = null;
+      ui.tracedItem = null;
+      syncTracerSelect();
+      renderInspector();
+      return;
+    }
+    const chip = ev.target.closest(".chip[data-filter]");
+    if (chip) {
+      ui.actFilter = chip.dataset.filter;
+      for (const c of document.querySelectorAll(".chip[data-filter]")) {
+        c.setAttribute("aria-pressed", c === chip ? "true" : "false");
+      }
+      applyActivityFilter();
+      return;
+    }
+    if (ev.target.id === "activity-toggle") {
+      ui.actAll = !ui.actAll;
+      applyActivityFilter();
+      return;
+    }
+    const pwBtn = ev.target.closest(".toggle-pw");
+    if (pwBtn) {
+      const inp = pwBtn.previousElementSibling;
+      if (inp && inp.tagName === "INPUT") {
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        pwBtn.textContent = show ? "Hide" : "Show";
+      }
+      return;
+    }
+    const copyBtn = ev.target.closest("[data-copy]");
+    if (copyBtn && navigator.clipboard) {
+      navigator.clipboard.writeText(copyBtn.dataset.copy).then(() => {
+        const prev = copyBtn.textContent;
+        copyBtn.textContent = "Copied";
+        setTimeout(() => { copyBtn.textContent = prev; }, 1400);
+      }).catch(() => {});
+    }
+  });
+
+  document.addEventListener("change", (ev) => {
+    if (ev.target.id === "flow-tracer") {
+      ui.tracedItem = ev.target.value || null;
+      if (ui.tracedItem) ui.selectedNode = null;
+      renderInspector();
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && (ui.selectedNode || ui.tracedItem)) {
+      ui.selectedNode = null;
+      ui.tracedItem = null;
+      syncTracerSelect();
+      renderInspector();
+      return;
+    }
+    const fnode = ev.target.closest(".fnode[data-node]");
+    if (fnode && ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(ev.key)) {
+      const all = [...document.querySelectorAll(".fnode[data-node]")];
+      const idx = all.indexOf(fnode);
+      if (idx < 0) return;
+      ev.preventDefault();
+      const next = (ev.key === "ArrowRight" || ev.key === "ArrowDown") ? (idx + 1) % all.length : (idx - 1 + all.length) % all.length;
+      all[next].focus();
+    }
+  });
+
+  if ("IntersectionObserver" in window) {
+    const links = new Map([...document.querySelectorAll('.tabs a[href^="#"]')].map((a) => [a.getAttribute("href").slice(1), a]));
+    const obs = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          for (const [id, link] of links) link.classList.toggle("is-active", id === entry.target.id);
+        }
+      }
+    }, { rootMargin: "-20% 0px -65% 0px" });
+    for (const id of links.keys()) {
+      const sec = document.getElementById(id);
+      if (sec) obs.observe(sec);
+    }
+  }
+
+  const canvas = document.getElementById("flow-canvas");
+  if (canvas && "ResizeObserver" in window) new ResizeObserver(drawEdges).observe(canvas);
+  window.addEventListener("resize", drawEdges);
+  mqDesktop.addEventListener?.("change", () => renderInspector());
+
+  syncNavCounts();
+  syncTracerSelect();
+  renderInspector();
+  applyActivityFilter();
   setInterval(refresh, 30000);
   document.addEventListener("visibilitychange", refresh);
 })();
@@ -861,9 +1554,9 @@ ICON = ('<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="cur
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 '
         '0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'
         '<path class="ac" d="M12 10v6m3-3-3 3-3-3"/></svg>')  # the app's icon: Lucide folder-down
-LIVE = ("live-status", "live-run", "live-flow", "live-needs", "live-apps", "live-latest", "live-activity")  # /live
+LIVE = ("live-status", "live-run", "live-needs", "live-now", "live-apps", "live-flow", "live-activity")  # /live
 ACTIVITY = 40  # events under Activity; `keeper events -n 200` has more
-LATEST = 5  # events on the Overview
+LATEST = 5  # initial compact Activity view count
 
 
 def dot(tone: str) -> str:
@@ -879,116 +1572,674 @@ def status_line(s: Status | None) -> str:
     if s is None:
         return ""
     detail = f'<span class="muted">{esc(s.detail)}</span>' if s.detail else ""
-    return f'<p class="st">{dot(s.tone)}<span>{esc(s.label)}</span>{detail}</p>'
+    return f'<p class="fnode-st">{dot(s.tone)}<span>{esc(s.label)}</span>{detail}</p>'
 
 
-class Node(NamedTuple):
-    """One box of How it connects: an app, this keeper, or the library."""
-    name: str
-    role: str
-    status: Status | None
-    use: str  # what the keeper does with it
-    extra: str = ""  # HTML under the use: folders and their sizes
-    cls: str = ""
+def event_category(entry: list) -> str:
+    """Classify an event for Activity filter chips."""
+    data = entry[2] if len(entry) > 2 and isinstance(entry[2], dict) else {}
+    kind = str(data.get("kind") or "")
+    if kind in ("imported", "movie_added", "show_added"):
+        return "import"
+    if kind in ("needs_look", "need_cleared", "check_failed", "unticked", "cli"):
+        return "need"
+    if kind in ("seed_stopped", "seed_done"):
+        return "seed"
+    if kind in ("settings", "client", "root_added", "root_removed", "indexer_proxy", "jellyfin_library", "state_reset"):
+        return "settings"
+    text = str(entry[1]).lower() if len(entry) > 1 else ""
+    if "imported" in text or "sorted:" in text:
+        return "import"
+    if "seed" in text:
+        return "seed"
+    if "needs" in text or "failed" in text:
+        return "need"
+    return "other"
 
 
-def app_node(app: str, state: dict) -> Node:
-    info = FLOW_APPS[app]
-    return Node(info.name, info.role, app_status(app, state), info.use)
+FLOW_STAGES = (
+    ("sources", "1. Sources"),
+    ("intake", "2. Intake & checks"),
+    ("decisions", "3. Keeper & arrs"),
+    ("folders", "4. Staging folders"),
+    ("library", "5. Library & watch"),
+)
+
+FLOW_EDGES = (
+    {"id": "e-req-bypass", "from": "jellyseerr", "to": "arr_bypass", "kind": "movie", "label": "Requested grab"},
+    {"id": "e-tr-untick", "from": "transmission", "to": "untick_classify", "kind": "movie", "label": "Added by hand"},
+    {"id": "e-tr-bypass", "from": "transmission", "to": "arr_bypass", "kind": "other", "label": "Tracked by arr"},
+    {"id": "e-py-top", "from": "pyload", "to": "top_downloads", "kind": "other", "label": "Saves to Downloads/"},
+    {"id": "e-qb-chk", "from": "qbittorrent", "to": "qbit_check", "kind": "other", "label": "Category or loose"},
+    {"id": "e-byp-rad", "from": "arr_bypass", "to": "radarr", "kind": "movie", "label": "Seed limits only"},
+    {"id": "e-byp-son", "from": "arr_bypass", "to": "sonarr", "kind": "tv", "label": "Seed limits only"},
+    {"id": "e-uc-rad", "from": "untick_classify", "to": "radarr", "kind": "movie", "label": "Movie match"},
+    {"id": "e-uc-son", "from": "untick_classify", "to": "sonarr", "kind": "tv", "label": "TV match"},
+    {"id": "e-uc-other", "from": "untick_classify", "to": "torrents_other", "kind": "other", "label": "Other torrent"},
+    {"id": "e-uc-needs", "from": "untick_classify", "to": "needs_node", "kind": "gap", "label": "Unmatched / error"},
+    {"id": "e-top-rad", "from": "top_downloads", "to": "radarr", "kind": "movie", "label": "Movie after 30m"},
+    {"id": "e-top-son", "from": "top_downloads", "to": "sonarr", "kind": "tv", "label": "TV after 30m"},
+    {"id": "e-top-files", "from": "top_downloads", "to": "files_dir", "kind": "other", "label": "Other / leftovers"},
+    {"id": "e-top-needs", "from": "top_downloads", "to": "needs_node", "kind": "gap", "label": "Symlinks / failed"},
+    {"id": "e-qb-tor", "from": "qbit_check", "to": "torrents_other", "kind": "other", "label": "With category: never moved"},
+    {"id": "e-qb-needs", "from": "qbit_check", "to": "needs_node", "kind": "gap", "label": "No category movie/TV (unsorted)"},
+    {"id": "e-rad-tor", "from": "radarr", "to": "torrents_movies", "kind": "movie", "label": "Torrents/Movies"},
+    {"id": "e-rad-med", "from": "radarr", "to": "media_movies", "kind": "movie", "label": "ManualImport / hardlink"},
+    {"id": "e-rad-needs", "from": "radarr", "to": "needs_node", "kind": "gap", "label": "Import failed / stalled"},
+    {"id": "e-son-tor", "from": "sonarr", "to": "torrents_tv", "kind": "tv", "label": "Torrents/TV"},
+    {"id": "e-son-med", "from": "sonarr", "to": "media_tv", "kind": "tv", "label": "sonarr_import / hardlink"},
+    {"id": "e-son-needs", "from": "sonarr", "to": "needs_node", "kind": "gap", "label": "Import failed / stalled"},
+    {"id": "e-tm-med", "from": "torrents_movies", "to": "media_movies", "kind": "movie", "label": "Hardlink / <=64 MB"},
+    {"id": "e-tm-needs", "from": "torrents_movies", "to": "needs_node", "kind": "gap", "label": "Kept after seed"},
+    {"id": "e-tt-med", "from": "torrents_tv", "to": "media_tv", "kind": "tv", "label": "Hardlink / <=64 MB"},
+    {"id": "e-tt-needs", "from": "torrents_tv", "to": "needs_node", "kind": "gap", "label": "Kept after seed"},
+    {"id": "e-mm-jf", "from": "media_movies", "to": "jellyfin", "kind": "movie", "label": "Plays movies"},
+    {"id": "e-mt-jf", "from": "media_tv", "to": "jellyfin", "kind": "tv", "label": "Plays shows"},
+    {"id": "e-hr-tr", "from": "hourly_repair", "to": "transmission", "kind": "hourly", "label": "Paths & ratio (1h)"},
+    {"id": "e-hr-qb", "from": "hourly_repair", "to": "qbittorrent", "kind": "hourly", "label": "Paths & TMM (1h)"},
+    {"id": "e-hr-rad", "from": "hourly_repair", "to": "radarr", "kind": "hourly", "label": "Client & root (1h)"},
+    {"id": "e-hr-son", "from": "hourly_repair", "to": "sonarr", "kind": "hourly", "label": "Client & root (1h)"},
+    {"id": "e-hr-jf", "from": "hourly_repair", "to": "jellyfin", "kind": "hourly", "label": "Libraries check (1h)"},
+    {"id": "e-rec-rad", "from": "recyclarr", "to": "radarr", "kind": "hourly", "label": "TRaSH profiles (04:30)"},
+    {"id": "e-rec-son", "from": "recyclarr", "to": "sonarr", "kind": "hourly", "label": "TRaSH profiles (04:30)"},
+    {"id": "e-rep-files", "from": "hourly_report", "to": "files_dir", "kind": "hourly", "label": "Space & 90d+ count (1h)"},
+)
 
 
-def folders(rows: list[tuple[str, str]]) -> str:
-    return '<ul class="folders">' + "".join(
-        f'<li><span class="folder">{esc(path)}</span>{esc(what)}</li>' for path, what in rows) + "</ul>"
+def _node_status_dict(s: Status | None) -> dict | None:
+    return {"label": s.label, "tone": s.tone, "detail": s.detail} if s else None
 
 
-def flow_stages(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> list[tuple[str, list[Node]]]:
-    """How it connects, as (stage, its boxes) from where downloads come in to where they are watched."""
+def _edge_ids_for(path_nodes: list[str]) -> list[str]:
+    pairs = set(zip(path_nodes, path_nodes[1:]))
+    return [e["id"] for e in FLOW_EDGES if (e["from"], e["to"]) in pairs]
+
+
+def flow_data(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> dict:
+    """Single source of truth for the interactive flowchart, inspector, and item tracer. Never includes keys."""
+    needs = needs_you(state, now)
+    torrents = _dict(state.get("torrents"))
+    pyload = _dict(state.get("pyload"))
+    looks = _dict(state.get("needs_look"))
+    kept = _dict(state.get("kept"))
     space = {k: v for k, v in _dict(state.get("space")).items() if isinstance(v, (int, float))}
-    old = state.get("old_files") if isinstance(state.get("old_files"), int) else 0
-    sizes = " · ".join(f"{name} {human(space[name])}" for name in ("Torrents", "Files") if name in space)
+    old_files = state.get("old_files") if isinstance(state.get("old_files"), int) else 0
+    fixes = state.get("fixes") if isinstance(state.get("fixes"), list) else []
     last = state.get("last_run")
-    ran = (Status(f"Ran {ago(last, now)}", "bad" if now - last > STALE else "good")
-           if isinstance(last, (int, float)) and last else Status("Not run yet", "off"))
-    keeper = Node("Downloads Keeper", "This app", ran, f"Every {every()} it sorts what arrived in Downloads:", folders([
-        ("Torrents/Movies", "Movie torrents while they seed. Radarr imports from here."),
-        ("Torrents/TV", "TV torrents while they seed. Sonarr imports from here."),
-        ("Torrents/", "Every other Transmission torrent, left as it is."),
-        ("Files/", "pyLoad downloads that are not movies or shows, and leftovers."
-         + (f" {plural(old, 'item')} untouched for 90+ days." if old else "")),
-    ]) + (f'<p class="sizes">{esc(sizes)}</p>' if sizes else ""), "keeper")
-    media = Node("Media", "Your library", None,
-                 "What Jellyfin plays. A movie that still seeds is a hardlink here, so it takes space once.", folders([
-                     ("Media/Movies", "Movies, one folder each, named for Jellyfin."),
-                     ("Media/TV", "Shows, with a folder for each season."),
-                 ]) + (f'<p class="sizes">Media {esc(human(space["Media"]))}</p>' if "Media" in space else ""))
-    return [
-        ("Comes in", [app_node("jellyseerr", state), app_node("transmission", state),
-                      Node("Phone login", "Port 9092", phone_status(user),
-                           "Transmission for phone apps. Use it over Tailscale; set the login under Settings."),
-                      app_node("pyload", state), app_node("qbittorrent", state)]),
-        ("Sorted", [keeper]),
-        ("Filed", [app_node("radarr", state), app_node("sonarr", state), app_node("prowlarr", state),
-                   Node("Recyclarr", "Quality profiles", recyclarr_status(keys),
-                        "Part of this app. Syncs TRaSH Guides profiles and naming into Radarr and Sonarr every "
-                        "night at 04:30.")]),
-        ("Watched", [media, app_node("jellyfin", state)]),
+
+    ev_rows = []
+    for e in events(state)[:ACTIVITY]:
+        what, why = sentence(e)
+        d = e[2] if len(e) > 2 and isinstance(e[2], dict) else {}
+        t = time.localtime(e[0])
+        ev_rows.append({"time": time.strftime("%H:%M", t), "what": what, "why": why, "kind": str(d.get("kind") or ""),
+                        "app": str(d.get("app") or "")})
+
+    def recent(*kinds: str, app: str = "") -> list[dict]:
+        out = []
+        for ev in ev_rows:
+            if ev["kind"] in kinds and (not app or ev["app"].lower() == app.lower()):
+                out.append({"time": ev["time"], "what": ev["what"]})
+                if len(out) >= 3:
+                    break
+        return out
+
+    # Categorize live records once
+    active_torrents = {h: r for h, r in torrents.items() if isinstance(r, dict)}
+    radarr_grabs = [(h, r) for h, r in active_torrents.items() if r.get("status") == "radarr"]
+    movie_torrents = [(h, r) for h, r in active_torrents.items() if r.get("status") in ("movie", "look")]
+    tv_torrents = [(h, r) for h, r in active_torrents.items() if r.get("status") == "tv"]
+    other_torrents = [(h, r) for h, r in active_torrents.items() if r.get("status") == "other"]
+    importing_torrents = [(h, r) for h, r in active_torrents.items() if isinstance(r.get("import"), dict)]
+    active_pyload = [(name, j) for name, j in pyload.items() if isinstance(j, dict) and "failed" not in j]
+    qbit_looks = [(k, d) for k, d in looks.items() if isinstance(d, dict) and d.get("kind") == "qbit_unsorted"]
+    radarr_needs = [n for n in needs if "Radarr" in n.title or "Radarr" in n.fix]
+    sonarr_needs = [n for n in needs if "Sonarr" in n.title or "Sonarr" in n.fix]
+    unticked_recent = sum(1 for ev in ev_rows if ev["kind"] == "unticked")
+    radarr_importing = [r for _, r in importing_torrents if _dict(r.get("import")).get("app", "Radarr") == "Radarr"]
+    sonarr_importing = [r for _, r in importing_torrents if _dict(r.get("import")).get("app") == "Sonarr"]
+    radarr_pyload = [(n, j) for n, j in active_pyload if j.get("app", "Radarr") == "Radarr"]
+    sonarr_pyload = [(n, j) for n, j in active_pyload if j.get("app") == "Sonarr"]
+
+    traces = {}
+    for h, r in active_torrents.items():
+        st_kind = str(r.get("status") or "")
+        name = str(r.get("name") or h)
+        if st_kind == "radarr":
+            p = ["jellyseerr", "arr_bypass", "transmission", "torrents_movies"]
+            cur, kind = "arr_bypass", "Requested grab"
+        elif st_kind == "other":
+            p = ["transmission", "untick_classify", "torrents_other"]
+            cur, kind = "torrents_other", "Other torrent"
+        elif st_kind == "look" or h in looks:
+            p = ["transmission", "untick_classify", "radarr", "needs_node"]
+            cur, kind = "needs_node", "Needs look"
+        elif st_kind == "tv":
+            p = ["transmission", "untick_classify", "sonarr", "torrents_tv"] + (["media_tv", "jellyfin"] if r.get("import") else [])
+            cur, kind = ("sonarr" if r.get("import") else "torrents_tv"), "TV torrent"
+        elif st_kind == "done":
+            is_tv_item = bool(r.get("series"))
+            p = ["transmission", "untick_classify", "sonarr" if is_tv_item else "radarr",
+                 "media_tv" if is_tv_item else "media_movies", "jellyfin"]
+            cur, kind = "jellyfin", "Imported"
+        else:
+            p = ["transmission", "untick_classify", "radarr", "torrents_movies"] + (["media_movies", "jellyfin"] if r.get("import") else [])
+            cur, kind = ("radarr" if r.get("import") else "torrents_movies"), "Movie torrent"
+        traces[f"torrent:{h}"] = {
+            "id": f"torrent:{h}", "name": name, "kind": kind,
+            "nodes": p, "edges": _edge_ids_for(p), "current": cur,
+            "summary": f"{kind} in Transmission",
+            "detail": f"Status: {st_kind}" + (f" · importing via {_dict(r.get('import')).get('app')}" if r.get("import") else ""),
+            "fix": "",
+        }
+
+    for name, j in pyload.items():
+        if not isinstance(j, dict):
+            continue
+        app = str(j.get("app") or "Radarr")
+        app_id = "sonarr" if app == "Sonarr" else "radarr"
+        med_id = "media_tv" if app == "Sonarr" else "media_movies"
+        if "failed" in j or name in looks:
+            p = ["pyload", "top_downloads", app_id, "needs_node"]
+            cur, kind = "needs_node", "pyLoad failed"
+            det = f"Import failed: {j.get('failed') or 'see Needs you'}"
+        else:
+            p = ["pyload", "top_downloads", app_id, med_id]
+            cur, kind = app_id, "pyLoad importing"
+            det = f"{app} is importing ({ago(j.get('posted'), now)})"
+        traces[f"pyload:{name}"] = {
+            "id": f"pyload:{name}", "name": name, "kind": kind,
+            "nodes": p, "edges": _edge_ids_for(p), "current": cur,
+            "summary": f"{kind} ({app})", "detail": det, "fix": "",
+        }
+
+    for key, d in looks.items():
+        if not isinstance(d, dict):
+            continue
+        lkind = str(d.get("kind") or "")
+        why, fix = look_reason(lkind, d)
+        name = str(d.get("name") or key)
+        src = d.get("source")
+        app = str(d.get("app") or "Radarr")
+        app_id = "sonarr" if app == "Sonarr" else "radarr"
+        if lkind == "qbit_unsorted":
+            p = ["qbittorrent", "qbit_check", "needs_node"]
+            kind_lbl = "qBittorrent unsorted"
+        elif src == "loose":
+            mid = "files_dir" if str(d.get("path") or "").startswith("Files/") else app_id
+            p = ["pyload", "top_downloads", mid, "needs_node"]
+            kind_lbl = f"pyLoad · {lkind}"
+        else:
+            mid = [app_id] if lkind in ("import_failed", "add_failed", "still_importing") else []
+            p = ["transmission", "untick_classify"] + mid + ["needs_node"]
+            kind_lbl = f"Torrent · {lkind}"
+        traces[f"look:{key}"] = {
+            "id": f"look:{key}", "name": name, "kind": kind_lbl,
+            "nodes": p, "edges": _edge_ids_for(p), "current": "needs_node",
+            "summary": f"Stopped at Needs you ({kind_lbl})", "detail": why, "fix": fix,
+        }
+
+    for key, krec in kept.items():
+        if not isinstance(krec, dict):
+            continue
+        folder = "torrents_tv" if "/TV" in str(krec.get("path") or "") else "torrents_movies"
+        p = ["transmission", folder, "needs_node"]
+        traces[f"kept:{key}"] = {
+            "id": f"kept:{key}", "name": str(krec.get("name") or key), "kind": "Kept after seed",
+            "nodes": p, "edges": _edge_ids_for(p), "current": "needs_node",
+            "summary": "Kept in Torrents/ after seeding",
+            "detail": f"{plural(len(krec.get('files') or []), 'file')} lacked a copy in Media/.",
+            "fix": f"Open Downloads/{short(str(krec.get('path') or ''))}, keep what you need and delete the rest.",
+        }
+
+    def tr_items(pairs, prefix="torrent"):
+        return [{"name": str(r.get("name") or h), "meta": ago(r.get("ts"), now), "trace": f"{prefix}:{h}"}
+                for h, r in pairs[:8]]
+
+    phone = phone_status(user)
+    recyc = recyclarr_status(keys)
+    needs_tone = "bad" if any(n.tone == "bad" for n in needs) else "warn" if needs else "good"
+    prowlarr_st = app_status("prowlarr", state)
+
+    nodes = [
+        # Column 1: Sources
+        {
+            "id": "jellyseerr", "stage": "sources", "name": "Requests", "role": "Radarr · Sonarr · Jellyseerr",
+            "status": _node_status_dict(app_status("jellyseerr", state)),
+            "badges": ([{"text": f"{len(radarr_grabs)} grabbed", "tone": "accent"}] if radarr_grabs else []),
+            "summary": FLOW_APPS["jellyseerr"].use,
+            "thresholds": ["Searches & grabs bypass sorting", "Seed limits still applied"],
+            "items": tr_items(radarr_grabs), "events": [],
+        },
+        {
+            "id": "transmission", "stage": "sources", "name": "Transmission", "role": "Movie & TV torrents",
+            "status": _node_status_dict(app_status("transmission", state)),
+            "badges": [{"text": f"Phone :9092 ({'on' if user else 'off'})", "tone": phone.tone}]
+            + ([{"text": f"{len(active_torrents)} tracked", "tone": "accent"}] if active_torrents else []),
+            "summary": FLOW_APPS["transmission"].use,
+            "thresholds": [f"Seed limit {seeding()}", "Phone RPC :9092 /transmission/rpc"],
+            "items": tr_items(list(active_torrents.items())), "events": recent("movie_added", "show_added", "seed_done"),
+        },
+        {
+            "id": "pyload", "stage": "sources", "name": "pyLoad", "role": "Direct downloads",
+            "status": _node_status_dict(app_status("pyload", state)),
+            "badges": ([{"text": f"{len(active_pyload)} active", "tone": "accent"}] if active_pyload else []),
+            "summary": FLOW_APPS["pyload"].use,
+            "thresholds": ["Saves to top of Downloads/", "30 min quiet timer"],
+            "items": [{"name": n, "meta": str(j.get("app") or ""), "trace": f"pyload:{n}"} for n, j in active_pyload[:8]],
+            "events": recent("imported", "to_files"),
+        },
+        {
+            "id": "qbittorrent", "stage": "sources", "name": "qBittorrent", "role": "Apps, games, music",
+            "status": _node_status_dict(app_status("qbittorrent", state)),
+            "badges": ([{"text": f"{len(qbit_looks)} unsorted", "tone": "warn"}] if qbit_looks else []),
+            "summary": FLOW_APPS["qbittorrent"].use,
+            "thresholds": ["Keeper never moves qBittorrent torrents", "Categories stay untouched"],
+            "items": [{"name": str(d.get("name") or k), "meta": "No category", "trace": f"look:{k}"}
+                      for k, d in qbit_looks[:8]],
+            "events": [],
+        },
+        # Column 2: Intake & checks
+        {
+            "id": "arr_bypass", "stage": "intake", "name": "Grabbed bypass", "role": "radarr_grabbed",
+            "status": None,
+            "badges": [{"text": f"{len(radarr_grabs)} bypassed", "tone": "accent" if radarr_grabs else "off"}],
+            "summary": "Torrents grabbed by Radarr, Sonarr, or Jellyseerr are already tracked by the arr app. The keeper only applies seeding limits.",
+            "thresholds": [f"Seed limit {seeding()}"],
+            "items": tr_items(radarr_grabs), "events": [],
+        },
+        {
+            "id": "untick_classify", "stage": "intake", "name": "Untick & Classify", "role": "Malware guard + TMDB",
+            "status": None,
+            "badges": [{"text": f"{len(active_torrents)} tracked", "tone": "accent" if active_torrents else "off"}]
+            + ([{"text": f"{unticked_recent} unticked", "tone": "warn"}] if unticked_recent else []),
+            "summary": "Unticks executables (.exe, .msi, .bat, .scr) in new Transmission torrents, then classifies video files via Sonarr parser or Radarr TMDB lookup.",
+            "thresholds": ["Executables unticked on metadata", "1080p vs 2160p/4K profile"],
+            "items": tr_items(movie_torrents + tv_torrents), "events": recent("unticked", "movie_added", "show_added"),
+        },
+        {
+            "id": "top_downloads", "stage": "intake", "name": "Top of Downloads/", "role": "30m quiet check",
+            "status": None,
+            "badges": ([{"text": f"{len(active_pyload)} importing", "tone": "accent"}] if active_pyload else []),
+            "summary": "Scans loose items at the top of Downloads/ once untouched for 30 minutes. Skips anything held by a torrent or containing symlinks.",
+            "thresholds": ["30 min quiet window", "No symlinks imported"],
+            "items": [{"name": n, "meta": "pyLoad", "trace": f"pyload:{n}"} for n, _ in active_pyload[:8]],
+            "events": recent("to_files", "imported"),
+        },
+        {
+            "id": "qbit_check", "stage": "intake", "name": "qBittorrent check", "role": "Category vs loose",
+            "status": _node_status_dict(Status(f"{plural(len(qbit_looks), 'unsorted item')}", "warn")
+                                        if qbit_looks else Status("No unsorted media", "good")),
+            "badges": [{"text": f"{len(qbit_looks)} no-category", "tone": "warn" if qbit_looks else "good"}],
+            "summary": "Torrents with a category stay untouched. Finished movies or shows with no category sit loose in Torrents/ and are flagged under Needs you because the keeper never moves qBittorrent downloads.",
+            "thresholds": ["Checks finished torrents (progress = 1)", "Flags kind: qbit_unsorted"],
+            "items": [{"name": str(d.get("name") or k), "meta": str(d.get("app") or ""), "trace": f"look:{k}"}
+                      for k, d in qbit_looks[:8]],
+            "events": recent("needs_look"),
+        },
+        # Column 3: Keeper & arrs
+        {
+            "id": "radarr", "stage": "decisions", "name": "Radarr", "role": "Movies",
+            "status": _node_status_dict(app_status("radarr", state)),
+            "badges": [{"text": f"{len(radarr_importing) + len(radarr_pyload)} importing",
+                        "tone": "accent" if (radarr_importing or radarr_pyload) else "off"}]
+            + ([{"text": f"{len(radarr_needs)} waiting", "tone": "warn"}] if radarr_needs else []),
+            "summary": FLOW_APPS["radarr"].use + f" Waits {plural(round(RADARR_GRACE / 60), 'minute')} after finish, then triggers ManualImport.",
+            "thresholds": [f"{plural(round(RADARR_GRACE / 60), 'minute')} grace", f"Stall warning > {round(IMPORT_NOTE / 60)}m"],
+            "items": [{"name": str(r.get("name") or h), "meta": "Importing", "trace": f"torrent:{h}"}
+                      for h, r in importing_torrents if _dict(r.get("import")).get("app", "Radarr") == "Radarr"]
+            + [{"name": n, "meta": "pyLoad", "trace": f"pyload:{n}"} for n, _ in radarr_pyload],
+            "events": recent("imported", "movie_added", app="Radarr"),
+        },
+        {
+            "id": "sonarr", "stage": "decisions", "name": "Sonarr", "role": "Shows",
+            "status": _node_status_dict(app_status("sonarr", state)),
+            "badges": [{"text": f"{len(sonarr_importing) + len(sonarr_pyload)} importing",
+                        "tone": "accent" if (sonarr_importing or sonarr_pyload) else "off"}]
+            + ([{"text": f"{len(sonarr_needs)} waiting", "tone": "warn"}] if sonarr_needs else []),
+            "summary": FLOW_APPS["sonarr"].use + f" Waits {plural(round(RADARR_GRACE / 60), 'minute')} after finish, then triggers sonarr_import.",
+            "thresholds": [f"{plural(round(RADARR_GRACE / 60), 'minute')} grace", f"Stall warning > {round(IMPORT_NOTE / 60)}m"],
+            "items": [{"name": str(r.get("name") or h), "meta": "Importing", "trace": f"torrent:{h}"}
+                      for h, r in importing_torrents if _dict(r.get("import")).get("app") == "Sonarr"]
+            + [{"name": n, "meta": "pyLoad", "trace": f"pyload:{n}"} for n, _ in sonarr_pyload],
+            "events": recent("imported", "show_added", app="Sonarr"),
+        },
+        {
+            "id": "needs_node", "stage": "decisions", "name": "Needs you", "role": "Manual review",
+            "status": _node_status_dict(Status(f"{plural(len(needs), 'item')}", needs_tone)
+                                        if needs else Status("All clear", "good")),
+            "badges": [{"text": f"{len(needs)} open", "tone": needs_tone}]
+            + ([{"text": f"{len(qbit_looks)} qBit", "tone": "warn"}] if qbit_looks else []),
+            "summary": "Collects stoppers (unreachable apps, missing keys), unmatched/failed imports, symlinks, kept files after seeding, and unsorted qBittorrent movies or shows.",
+            "thresholds": ["Clears automatically when sorted or gone", "Manage via keeper CLI or Manual Import"],
+            "items": [{"name": n.title, "meta": n.meta or n.tone,
+                       "trace": n.key if n.key.startswith(("look:", "kept:")) else ""} for n in needs[:8]],
+            "events": recent("needs_look", "need_cleared"),
+        },
+        # Column 4: Staging folders
+        {
+            "id": "torrents_movies", "stage": "folders", "name": "Torrents/Movies", "role": "Seeding movies",
+            "status": None,
+            "badges": [{"text": f"{len(movie_torrents)} seeding", "tone": "accent" if movie_torrents else "off"}]
+            + ([{"text": f"{len(kept)} kept", "tone": "warn"}] if kept else []),
+            "summary": "Movie torrents from Transmission (after Torrents/_incomplete/). Radarr hardlinks from here; files without a library copy stay after seeding.",
+            "thresholds": [f"Seeds until {seeding()}", "<=64 MB byte check before delete"],
+            "items": tr_items(movie_torrents) + [
+                {"name": str(krec.get("name") or k), "meta": "Kept after seed", "trace": f"kept:{k}"}
+                for k, krec in kept.items() if "/TV" not in str(_dict(krec).get("path") or "")],
+            "events": recent("seed_stopped", "seed_done"),
+        },
+        {
+            "id": "torrents_tv", "stage": "folders", "name": "Torrents/TV", "role": "Seeding shows",
+            "status": None,
+            "badges": [{"text": f"{len(tv_torrents)} seeding", "tone": "accent" if tv_torrents else "off"}],
+            "summary": "TV torrents from Transmission. Sonarr hardlinks episodes from here; unimported files stay after seeding.",
+            "thresholds": [f"Seeds until {seeding()}", "<=64 MB byte check before delete"],
+            "items": tr_items(tv_torrents),
+            "events": recent("seed_stopped", "seed_done"),
+        },
+        {
+            "id": "torrents_other", "stage": "folders", "name": "Torrents/", "role": "Untouched & loose",
+            "status": None,
+            "badges": ([{"text": human(space["Torrents"]), "tone": "off"}] if "Torrents" in space else [])
+            + ([{"text": f"{len(other_torrents)} other", "tone": "off"}] if other_torrents else [])
+            + ([{"text": f"{len(qbit_looks)} loose qBit", "tone": "warn"}] if qbit_looks else []),
+            "summary": "Holds non-media Transmission torrents, categorized qBittorrent torrents (Torrents/<category>/), and any uncategorized qBittorrent downloads.",
+            "thresholds": ["Skipped by tidy()", "Never moved by keeper"],
+            "items": tr_items(other_torrents) + [
+                {"name": str(d.get("name") or k), "meta": "qBit no category", "trace": f"look:{k}"}
+                for k, d in qbit_looks[:6]],
+            "events": [],
+        },
+        {
+            "id": "files_dir", "stage": "folders", "name": "Files/", "role": "Everything else",
+            "status": None,
+            "badges": ([{"text": human(space["Files"]), "tone": "off"}] if "Files" in space else [])
+            + ([{"text": f"{old_files} aged 90d+", "tone": "warn" if old_files else "off"}] if old_files else []),
+            "summary": "Non-media pyLoad downloads and leftovers after an import (.nfo, notes, photos). Report lists items untouched for 90+ days.",
+            "thresholds": ["Moved after 30m quiet", "90+ days flagged in report"],
+            "items": [], "events": recent("to_files"),
+        },
+        # Column 5: Library & watch
+        {
+            "id": "media_movies", "stage": "library", "name": "Media/Movies", "role": "Radarr library",
+            "status": None,
+            "badges": ([{"text": f"Media {human(space['Media'])}", "tone": "good"}] if "Media" in space else []),
+            "summary": "Movies organized as Title (Year) [tmdbid-N]/. Hardlinked with Torrents/Movies so seeding takes space once.",
+            "thresholds": ["Created automatically if missing", "Symlinks never count as copies"],
+            "items": [], "events": recent("imported", app="Radarr"),
+        },
+        {
+            "id": "media_tv", "stage": "library", "name": "Media/TV", "role": "Sonarr library",
+            "status": None,
+            "badges": [],
+            "summary": "Shows organized by season folders. Hardlinked with Torrents/TV so seeding episodes take space once.",
+            "thresholds": ["Created automatically if missing", "Symlinks never count as copies"],
+            "items": [], "events": recent("imported", app="Sonarr"),
+        },
+        {
+            "id": "jellyfin", "stage": "library", "name": "Jellyfin", "role": "Playback",
+            "status": _node_status_dict(app_status("jellyfin", state)),
+            "badges": ([{"text": "Whole Downloads lib!", "tone": "bad"}] if state.get("jellyfin_all_downloads") else []),
+            "summary": FLOW_APPS["jellyfin"].use,
+            "thresholds": ["Library must point at Media/Movies & Media/TV", "Never point at all of Downloads/"],
+            "items": [], "events": recent("jellyfin_library"),
+        },
+        # Hourly loop rail
+        {
+            "id": "hourly_repair", "stage": "hourly", "name": "Settings Repair (1h)", "role": "Hourly + Prowlarr",
+            "status": _node_status_dict(prowlarr_st),
+            "badges": ([{"text": f"Last fix {ago(fixes[-1][0], now)}", "tone": "good"}] if fixes else [])
+            + ([{"text": "FlareSolverr proxy", "tone": "warn"}] if state.get("indexer_proxy") else [])
+            + ([{"text": "Jellyfin lib warning", "tone": "bad"}] if state.get("jellyfin_all_downloads") else []),
+            "summary": "Restores drifted Transmission/qBittorrent paths & ratios, Radarr/Sonarr download clients & root folders, checks Prowlarr for FlareSolverr, and checks Jellyfin libraries.",
+            "thresholds": ["Runs every hour (1m retry if app down)", "Enables Transmission, disables qBit in arrs"],
+            "items": [{"name": str(t), "meta": ago(ts, now), "trace": ""} for ts, t in fixes[-3:] if isinstance(ts, (int, float))],
+            "events": recent("settings", "client", "root_added", "root_removed", "indexer_proxy", "jellyfin_library"),
+        },
+        {
+            "id": "recyclarr", "stage": "hourly", "name": "Recyclarr (04:30)", "role": "TRaSH quality profiles",
+            "status": _node_status_dict(recyc),
+            "badges": [{"text": "04:30 daily", "tone": recyc.tone}],
+            "summary": "Part of Downloads Keeper. Syncs TRaSH Guides profiles (HD/UHD Bluray + WEB, WEB-1080p/2160p) and Jellyfin naming into Radarr and Sonarr.",
+            "thresholds": ["Config: recyclarr/recyclarr.yml", "Secrets synced automatically"],
+            "items": [], "events": [],
+        },
+        {
+            "id": "hourly_report", "stage": "hourly", "name": "Report & Space (1h)", "role": "Keeper report.md",
+            "status": _node_status_dict(Status(f"Ran {ago(last, now)}", "bad" if isinstance(last, (int, float)) and last and now - last > STALE else "good")
+                                        if isinstance(last, (int, float)) and last else Status("Not run yet", "off")),
+            "badges": ([{"text": f"{len(space)} folders measured", "tone": "off"}] if space else [])
+            + ([{"text": f"{old_files} aged 90d+", "tone": "warn"}] if old_files else []),
+            "summary": "Writes Keeper report.md into Downloads/ and the app's own data folder, measures Media/Torrents/Files sizes, and counts items in Files/ untouched 90+ days.",
+            "thresholds": ["Hourly clock", "90-day age threshold for Files/"],
+            "items": [{"name": f"{k}: {human(v)}", "meta": "Disk usage", "trace": ""} for k, v in space.items()],
+            "events": [],
+        },
     ]
+
+    alerts = []
+    if qbit_looks:
+        alerts.append(f"{plural(len(qbit_looks), 'qBittorrent movie or show')} sitting unsorted in Torrents/.")
+    if state.get("indexer_proxy"):
+        alerts.append("Prowlarr has an indexer proxy (FlareSolverr) enabled.")
+    if state.get("jellyfin_all_downloads"):
+        alerts.append("A Jellyfin library points at all of Downloads.")
+    for step, err in _dict(state.get("problems")).items():
+        alerts.append(f"{step}: {err}")
+
+    return {"nodes": nodes, "edges": list(FLOW_EDGES), "traces": traces, "alerts": alerts}
 
 
 def render_flow(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> str:
-    """The same boxes twice: a diagram on a wide screen, and on a narrow one a short list (one line each, what
-    the keeper uses it for one tap away), so the phone gets to Recent activity without scrolling past it."""
-    stages = flow_stages(state, keys, user, now)
-    diagram = '<ol class="flow">' + "".join(
-        f'<li class="stage"><h3 class="stage-h">{esc(title)}</h3><ul class="nodes">'
-        + "".join(f'<li class="{" ".join(["node", n.cls]).strip()}"><div class="node-h"><span class="name">'
-                  f'{esc(n.name)}</span><span class="role">{esc(n.role)}</span></div>{status_line(n.status)}'
-                  f'<p class="use">{esc(n.use)}</p>{n.extra}</li>' for n in nodes)
-        + "</ul></li>" for title, nodes in stages) + "</ol>"
-    rows = "".join(
-        f'<h3 class="stage-h">{esc(title)}</h3><ul class="rows">'
-        + "".join(f'<li><details data-k="{esc(n.name)}"><summary><span class="who"><span class="name">{esc(n.name)}'
-                  f'</span><span class="role">{esc(n.role)}</span></span>'
-                  + (f'<span class="st">{dot(n.status.tone)}<span>{esc(n.status.label)}</span></span>' if n.status else "")
-                  + '</summary><div class="more">'
-                  + (f'<p class="muted">{esc(n.status.detail)}</p>' if n.status and n.status.detail else "")
-                  + f'<p class="use">{esc(n.use)}</p>{n.extra}</div></details></li>' for n in nodes)
-        + "</ul>" for title, nodes in stages)
-    return diagram + f'<div class="flow-list">{rows}</div>'
+    """Unified responsive flowchart (5 columns on desktop, vertical lanes on phones) with embedded JSON state."""
+    data = flow_data(state, keys, user, now)
+    by_stage = {sid: [] for sid, _ in FLOW_STAGES}
+    hourly_nodes = []
+    for node in data["nodes"]:
+        if node["stage"] == "hourly":
+            hourly_nodes.append(node)
+        else:
+            by_stage[node["stage"]].append(node)
+
+    def render_node(n: dict) -> str:
+        st = n["status"]
+        st_html = ""
+        if st:
+            det = f'<span class="muted">{esc(st["detail"])}</span>' if st.get("detail") else ""
+            st_html = f'<span class="fnode-st">{dot(st["tone"])}<span>{esc(st["label"])}</span>{det}</span>'
+        badges_html = "".join(f'<span class="fbadge {esc(b["tone"])}">{esc(b["text"])}</span>' for b in n["badges"])
+        badges_wrap = f'<span class="fnode-badges">{badges_html}</span>' if badges_html else ""
+        cls = "fnode"
+        if n["id"] in ("untick_classify", "hourly_repair", "hourly_report"):
+            cls += " keeper"
+        if st and st["tone"] in ("warn", "bad"):
+            cls += f' is-{st["tone"]}'
+        elif any(b["tone"] == "warn" for b in n["badges"]):
+            cls += " is-warn"
+        return (f'<button type="button" class="{cls}" data-node="{esc(n["id"])}" aria-pressed="false" '
+                f'aria-controls="flow-inspector"><span class="fnode-h"><span class="fnode-name">{esc(n["name"])}'
+                f'</span><span class="fnode-role">{esc(n["role"])}</span></span>{st_html}{badges_wrap}</button>')
+
+    cols = "".join(
+        f'<li class="stage" data-stage="{esc(sid)}"><h3 class="stage-h">{esc(title)}</h3><ul class="fnodes">'
+        + "".join(f"<li>{render_node(n)}</li>" for n in by_stage[sid])
+        + "</ul></li>" for sid, title in FLOW_STAGES)
+    hourly_html = (
+        '<div class="flow-hourly"><h3 class="stage-h">Hourly loop &amp; profiles</h3><div class="flow-hourly-grid">'
+        + "".join(render_node(n) for n in hourly_nodes) + "</div></div>"
+    )
+    opts = "".join(f'<option value="{esc(tid)}">{esc(tr["name"])} ({esc(tr["kind"])})</option>'
+                   for tid, tr in data["traces"].items())
+    payload = esc(json.dumps(data, separators=(",", ":")))
+    return (
+        f'<div id="flow-root" data-flow="{payload}">'
+        '<div class="flow-toolbar">'
+        '<div class="tracer-wrap"><label for="flow-tracer">Follow an item</label>'
+        f'<select id="flow-tracer"><option value="">Choose an active item…</option>{opts}</select>'
+        '<button type="button" class="btn-ghost btn-sm" id="flow-clear" hidden>Clear selection</button></div>'
+        '</div>'
+        '<div class="flow-legend" aria-label="Flow edge legend">'
+        '<span class="legend-item"><span class="legend-line movie"></span>Movies (Radarr)</span>'
+        '<span class="legend-item"><span class="legend-line tv"></span>TV (Sonarr)</span>'
+        '<span class="legend-item"><span class="legend-line other"></span>Other / qBit category (untouched)</span>'
+        '<span class="legend-item"><span class="legend-line gap"></span>Unsorted / Needs you</span>'
+        '<span class="legend-item"><span class="legend-line hourly"></span>Hourly loop</span>'
+        '</div>'
+        '<div id="flow-shell" class="flow-shell">'
+        '<div id="flow-canvas" class="flow-canvas">'
+        '<svg id="flow-edges" class="flow-edges" aria-hidden="true"></svg>'
+        f'<ol class="flow-grid">{cols}</ol>{hourly_html}'
+        '</div>'
+        '<aside id="flow-inspector" class="flow-inspector" aria-live="polite">'
+        '<div class="insp-head"><div><h3>Inspect a step</h3>'
+        '<p class="insp-sub">Click, tap, or press Enter on any box in the flowchart.</p></div></div>'
+        '<div class="insp-sec"><h4>How it works</h4>'
+        '<p>Movies and shows from Transmission or pyLoad go through Radarr and Sonarr into Media/. '
+        'qBittorrent is never moved; uncategorized movies or shows there are flagged under Needs you.</p></div>'
+        '</aside>'
+        '</div></div>'
+    )
+
+
+NEED_BADGES = {
+    "unmatched": "Unmatched",
+    "add_failed": "Add failed",
+    "import_failed": "Import failed",
+    "symlinks": "Symlinks",
+    "still_importing": "Still importing",
+    "qbit_unsorted": "Unsorted in Torrents/",
+    "kept": "Kept in Torrents/",
+    "error": "Error",
+    "errors": "Run error",
+    "jellyfin_library": "Jellyfin library",
+}
 
 
 def render_needs(needs: list[Need]) -> str:
     if not needs:
-        return (f'<p class="empty">{dot("good")}<span>Nothing needs you. Anything the keeper cannot sort on its own '
-                "shows up here, with where to fix it.</span></p>")
+        return (f'<p class="empty good" data-count="0" data-tone="good">{dot("good")}'
+                '<span>All good · nothing needs you. Anything the keeper cannot sort on its own appears here.</span></p>')
     items = []
     for n in needs:
+        badge_text = "Stopper" if n.tone == "bad" else NEED_BADGES.get(n.kind, "")
+        badge = f'<span class="pill {n.tone}">{esc(badge_text)}</span>' if badge_text else ""
         meta = f'<span class="meta">{esc(n.meta)}</span>' if n.meta else ""
         why = f'<p class="why">{esc(n.why)}</p>' if n.why else ""
         go = ' <a href="#settings">Go to Settings</a>' if n.settings else ""
-        opened = " open" if n.tone == "bad" else ""  # what stops the keeper is read at once; the rest one tap away
-        items.append(f'<li class="need {n.tone}"><details data-k="{esc(n.key)}"{opened}><summary class="need-h">'
-                     f'{dot(n.tone)}<h3>{esc(n.title)}</h3>{meta}</summary>'
-                     f'<div class="need-b">{why}<p class="fix"><b>Fix:</b>{crumbs(n.fix)}{go}</p></div></details></li>')
-    return f'<ul class="needs">{"".join(items)}</ul>'
+        opened = " open" if n.tone == "bad" else ""
+        actions = []
+        if n.key.startswith(("look:", "kept:")):
+            actions.append(f'<button type="button" class="btn-ghost btn-sm" data-trace="{esc(n.key)}">Trace in flow</button>')
+            cmd = f"keeper show {n.key}"
+            actions.append(f'<code class="cli-cmd">{esc(cmd)}</code>')
+        elif n.key == "errors" or n.key in FLOW_APPS:
+            actions.append('<code class="cli-cmd">keeper run</code>')
+        act_html = f'<div class="need-actions">{"".join(actions)}</div>' if actions else ""
+        items.append(
+            f'<li class="need {n.tone}"><details data-k="{esc(n.key)}"{opened}><summary class="need-h">'
+            f'{dot(n.tone)}<div class="need-title-wrap"><div class="need-top"><h3>{esc(n.title)}</h3>{badge}</div>'
+            f'{meta}</div></summary><div class="need-b">{why}<p class="fix"><b>Fix:</b>{crumbs(n.fix)}{go}</p>'
+            f'{act_html}</div></details></li>'
+        )
+    worst = "bad" if any(n.tone == "bad" for n in needs) else "warn"
+    return f'<ul class="needs" data-count="{len(needs)}" data-tone="{worst}">{"".join(items)}</ul>'
+
+
+def render_now(state: dict, now: float) -> str:
+    """In-flight pipeline items (Transmission, pyLoad, qBittorrent loose) plus segmented storage usage."""
+    items = []
+    for h, r in _dict(state.get("torrents")).items():
+        if not isinstance(r, dict):
+            continue
+        st = str(r.get("status") or "")
+        if st in ("done", "other"):
+            continue
+        imp = r.get("import") if isinstance(r.get("import"), dict) else None
+        if imp:
+            label, tone = f"{imp.get('app') or 'Radarr'} importing", "accent"
+        elif st == "radarr":
+            label, tone = "Requested grab (seed only)", "off"
+        elif st == "look":
+            label, tone = "Needs look", "warn"
+        else:
+            label, tone = f"Seeding ({'TV' if st == 'tv' else 'Movie'})", "good"
+        items.append({"name": str(r.get("name") or h), "label": label, "tone": tone,
+                      "meta": ago(r.get("ts"), now), "trace": f"torrent:{h}"})
+
+    for name, j in _dict(state.get("pyload")).items():
+        if not isinstance(j, dict) or "failed" in j:
+            continue
+        app = str(j.get("app") or "Radarr")
+        items.append({"name": name, "label": f"{app} importing (pyLoad)", "tone": "accent",
+                      "meta": ago(j.get("posted"), now), "trace": f"pyload:{name}"})
+
+    for k, d in _dict(state.get("needs_look")).items():
+        if isinstance(d, dict) and d.get("kind") == "qbit_unsorted":
+            items.append({"name": str(d.get("name") or k), "label": "Loose in Torrents/ (qBittorrent)",
+                          "tone": "warn", "meta": ago(d.get("ts"), now), "trace": f"look:{k}"})
+
+    if items:
+        rows = "".join(
+            f'<li class="now-item"><div class="now-item-main"><span class="now-item-name">{esc(it["name"])}</span>'
+            f'<div class="now-item-meta"><span class="pill {esc(it["tone"])}">{esc(it["label"])}</span>'
+            f'<span>{esc(it["meta"])}</span></div></div>'
+            f'<button type="button" class="btn-ghost btn-sm" data-trace="{esc(it["trace"])}">Trace</button></li>'
+            for it in items
+        )
+        list_html = f'<ul class="now-list">{rows}</ul>'
+    else:
+        list_html = f'<p class="idle-note">{dot("good")}<span>Pipeline idle · no torrents or pyLoad imports in flight.</span></p>'
+
+    space = {k: v for k, v in _dict(state.get("space")).items() if isinstance(v, (int, float)) and v > 0}
+    total = sum(space.get(k, 0) for k in ("Media", "Torrents", "Files"))
+    old_files = state.get("old_files") if isinstance(state.get("old_files"), int) else 0
+    storage_html = ""
+    if total > 0 or old_files:
+        segs = "".join(
+            f'<div class="seg-{k.lower()}" style="width:{space[k] / total * 100:.2f}%"></div>'
+            for k in ("Media", "Torrents", "Files") if k in space and total > 0
+        )
+        legend = "".join(
+            f'<span><i class="swatch seg-{k.lower()}" aria-hidden="true"></i>{k} {esc(human(space[k]))}</span>'
+            for k in ("Media", "Torrents", "Files") if k in space
+        )
+        old_pill = (f'<span class="pill warn">{esc(plural(old_files, "item"))} in Files/ untouched 90+ days</span>'
+                    if old_files else "")
+        storage_html = (
+            '<div class="storage">'
+            + (f'<div class="storage-bar" aria-hidden="true">{segs}</div>' if segs else "")
+            + f'<div class="storage-legend">{legend}{old_pill}</div></div>'
+        )
+    return (f'<div class="card" data-count="{len(items)}"><div class="card-h"><h3>In flight &amp; storage</h3>'
+            f'<span class="pill">{esc(plural(len(items), "item"))}</span></div>{list_html}{storage_html}</div>')
 
 
 def render_apps(state: dict, keys: dict[str, tuple[str, str]], user: str, now: float) -> str:
-    """Every box of How it connects that has a status, one small tile each: the Overview's answer to "does it all
-    run". What each one is for is under How it works, and in each tile's tooltip."""
-    nodes = [n for _, stage in flow_stages(state, keys, user, now) for n in stage if n.status]
-    return '<ul class="tiles">' + "".join(
-        f'<li class="tile {n.status.tone}" title="{esc(n.use)}"><span class="name">{esc(n.name)}</span>'
-        f'<span class="st">{dot(n.status.tone)}<span>{esc(n.status.label)}</span></span></li>' for n in nodes) + "</ul>"
-
-
-def render_latest(state: dict, now: float) -> str:
-    entries = events(state)[:LATEST]
-    if not entries:
-        return f'<p class="empty">{dot("off")}<span>Nothing yet.</span></p>'
-    return '<ol class="latest">' + "".join(
-        f'<li><time>{esc(ago(e[0], now))}</time><span>{esc(sentence(e)[0])}</span></li>' for e in entries) + "</ol>"
+    """Connected apps grouped by role. Each pill focuses that node in the flowchart."""
+    groups = [
+        ("Core", [("transmission", FLOW_APPS["transmission"].name, app_status("transmission", state)),
+                  ("radarr", FLOW_APPS["radarr"].name, app_status("radarr", state)),
+                  ("sonarr", FLOW_APPS["sonarr"].name, app_status("sonarr", state))]),
+        ("Sources & outputs", [("jellyseerr", FLOW_APPS["jellyseerr"].name, app_status("jellyseerr", state)),
+                               ("pyload", FLOW_APPS["pyload"].name, app_status("pyload", state)),
+                               ("qbittorrent", FLOW_APPS["qbittorrent"].name, app_status("qbittorrent", state)),
+                               ("hourly_repair", FLOW_APPS["prowlarr"].name, app_status("prowlarr", state)),
+                               ("jellyfin", FLOW_APPS["jellyfin"].name, app_status("jellyfin", state))]),
+        ("Built-in", [("recyclarr", "Recyclarr", recyclarr_status(keys)),
+                      ("transmission", "Phone :9092", phone_status(user))]),
+    ]
+    out = []
+    for label, entries in groups:
+        pills = []
+        for node_id, name, st in entries:
+            det = f'<span class="muted">{esc(st.detail)}</span>' if st.detail and st.tone in ("bad", "warn") else ""
+            pills.append(
+                f'<a href="#flow" class="app-pill {st.tone}" data-node="{esc(node_id)}">{dot(st.tone)}'
+                f'<span class="name">{esc(name)}</span><span class="app-st">{esc(st.label)}</span>{det}</a>'
+            )
+        out.append(f'<div><p class="app-group-label">{esc(label)}</p><div class="app-pills">{"".join(pills)}</div></div>')
+    return f'<div class="card"><div class="card-h"><h3>Apps &amp; services</h3><span class="sub">Tap to inspect in flow</span></div><div class="app-groups">{"".join(out)}</div></div>'
 
 
 def day(ts: float, now: float) -> str:
@@ -1009,11 +2260,15 @@ def render_activity(state: dict, now: float) -> str:
         rows = []
         for entry in group:
             what, why = sentence(entry)
+            cat = event_category(entry)
             t = time.localtime(entry[0])
             stamp = f'<time datetime="{time.strftime("%Y-%m-%dT%H:%M", t)}">{time.strftime("%H:%M", t)}</time>'
-            rows.append(f'<li><details data-k="{entry[0]}-{digest(str(entry[1]))[:8]}"><summary>{stamp}<span class="what">{esc(what)}</span>'
-                        f'</summary><p class="why">{crumbs(why)}</p></details></li>' if why else
-                        f'<li><div class="line">{stamp}<span class="what">{esc(what)}</span></div></li>')
+            rows.append(
+                f'<li><details data-k="{entry[0]}-{digest(str(entry[1]))[:8]}" data-cat="{cat}"><summary>{stamp}'
+                f'<span class="what">{esc(what)}</span></summary><p class="why">{crumbs(why)}</p></details></li>'
+                if why else
+                f'<li><div class="line" data-cat="{cat}">{stamp}<span class="what">{esc(what)}</span></div></li>'
+            )
         out.append(f'<h3 class="day">{esc(label)}</h3><ol class="events">{"".join(rows)}</ol>')
     return "".join(out)
 
@@ -1040,8 +2295,8 @@ def live_parts(state: dict, keys: dict[str, tuple[str, str]], user: str, now: fl
     them again for app.js to swap in."""
     needs = needs_you(state, now)
     return dict(zip(LIVE, (render_status(state, needs, now), render_run(state, now),
-                           render_flow(state, keys, user, now), render_needs(needs),
-                           render_apps(state, keys, user, now), render_latest(state, now),
+                           render_needs(needs), render_now(state, now),
+                           render_apps(state, keys, user, now), render_flow(state, keys, user, now),
                            render_activity(state, now))))
 
 
@@ -1069,6 +2324,8 @@ def render_rules() -> str:
          "Anything at the top of Downloads that is not a movie or show, once nothing in it changed for 30 minutes."),
         ("Leaves some things alone",
          "qBittorrent's torrents, and whatever Radarr or Sonarr fetched themselves, such as Jellyseerr requests."),
+        ("Flags unsorted qBittorrent movies and shows",
+         "Finished qBittorrent downloads with no category that hold movies or episodes sit loose in Torrents/ and show under Needs you."),
         ("Repairs settings every hour",
          "Download folders, Transmission's seeding ratio, Radarr's and Sonarr's root folders and download clients. "
          "Umbrel's media set-up can reset them when an app is reinstalled."),
@@ -1088,39 +2345,49 @@ def render_settings(keys: dict[str, tuple[str, str]], saved: dict[str, str], use
             source = '<span class="src">not set (optional)</span>'
         else:
             source = '<span class="src missing">missing</span>'
+        req_pill = '<span class="pill">Optional</span>' if app in OPTIONAL else '<span class="pill accent">Required</span>'
         hint = ("Leave empty to keep the saved key" if app in saved else
                 "Leave empty to keep it" if keys[app][0] else "Paste the API key")
         forget = (f'<label class="check"><input type="checkbox" name="forget" value="{app}"> Forget the saved key'
                   "</label>" if app in saved else "")
-        fields.append(f'<div class="field"><div class="field-h"><label for="{app}">{esc(name)}</label>{source}{forget}'
-                      f'</div><input id="{app}" name="{app}" type="password" autocomplete="off" '
-                      f'placeholder="{esc(hint)}"></div>')
+        fields.append(
+            f'<div class="field"><div class="field-h"><label for="{app}">{esc(name)}</label>{source}'
+            f'{req_pill}{forget}</div><div class="input-row"><input id="{app}" name="{app}" type="password" '
+            f'autocomplete="off" placeholder="{esc(hint)}"><button type="button" class="toggle-pw">Show</button>'
+            '</div></div>'
+        )
     login = (f"Phone apps sign in to Transmission on port 9092 as <b>{esc(user)}</b>." if user else
              "No login yet: port 9092 refuses everyone until you set one.")
-    return f"""<form class="settings" method="post" action="settings#settings">
-<fieldset><legend>API keys</legend>
+    return f"""<form class="settings" method="post" action="settings#settings"><div class="settings-grid">
+<fieldset class="settings-card"><legend>API keys</legend>
 <p class="hint">Radarr, Sonarr and Prowlarr keys are read from those apps when this app starts. Fill in a key only if
 it is missing or wrong: a key saved here wins over a found one and is used within a minute. Jellyfin's key is in
 Jellyfin under Dashboard › API Keys. Keys are never shown.</p>
 {"".join(fields)}
+<button class="primary" type="submit">Save</button>
 </fieldset>
-<fieldset><legend>Transmission from your phone</legend>
-<p class="hint">{login} Address: your Umbrel's Tailscale name, port 9092, RPC path /transmission/rpc. Port 9092 is
-plain HTTP: the login and your downloads cross the network unencrypted. Use it over Tailscale, which encrypts it, and
-never forward the port to the internet. Enter a new password to change the login.</p>
+<fieldset class="settings-card"><legend>Transmission from your phone</legend>
+<p class="hint">{login} Use it over Tailscale (port 9092 is plain HTTP; never forward it to the internet). Enter a new password to change the login.</p>
+<table class="conn-table">
+<tr><th>Port</th><td>9092</td></tr>
+<tr><th>RPC path</th><td>/transmission/rpc</td></tr>
+<tr><th>HTTPS</th><td>Off (encrypted by Tailscale)</td></tr>
+</table>
 <div class="field"><label for="remote_user">Username</label>
 <input id="remote_user" name="remote_user" type="text" autocomplete="username" value="{esc(user)}"></div>
 <div class="field"><label for="remote_password">Password</label>
-<input id="remote_password" name="remote_password" type="password" autocomplete="new-password"
-aria-describedby="password-rule"><p class="hint" id="password-rule">{MIN_PASSWORD} to {MAX_PASSWORD} bytes: a letter
+<div class="input-row"><input id="remote_password" name="remote_password" type="password" autocomplete="new-password"
+aria-describedby="password-rule"><button type="button" class="toggle-pw">Show</button></div>
+<p class="hint" id="password-rule">{MIN_PASSWORD} to {MAX_PASSWORD} bytes: a letter
 or digit is one byte, an accented letter or emoji 2 to 4.</p></div>
+<button class="primary" type="submit">Save</button>
 </fieldset>
-<button type="submit">Save</button>
-</form>"""
+</div></form>"""
 
 
 def page(state: dict, report: str, keys: dict[str, tuple[str, str]], saved: dict[str, str], user: str,
          now: float, version: str, notice: str = "", errors: list[str] | None = None) -> str:
+    needs = needs_you(state, now)
     parts = live_parts(state, keys, user, now)
 
     def live(pid: str, attrs: str = "") -> str:
@@ -1130,39 +2397,59 @@ def page(state: dict, report: str, keys: dict[str, tuple[str, str]], saved: dict
     if notice:
         message += f'<p class="msg" role="status">{esc(notice)}</p>'
     report_html = markdown(report) if report.strip() else "<p>No report yet. It is written every hour.</p>"
+    n_needs = len(needs)
+    needs_tone = "bad" if any(n.tone == "bad" for n in needs) else "warn" if needs else "good"
+    needs_badge = f'<span class="nav-count" id="nav-needs-count" data-tone="{needs_tone}"{"" if n_needs else " hidden"}>{n_needs}</span>'
+    now_badge = '<span class="nav-count" id="nav-now-count" hidden>0</span>'
+    calm_cls = " is-calm" if n_needs == 0 else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Downloads Keeper</title><style>{CSS}</style><script src="app.js" defer></script></head>
 <body>
 <header class="top"><div class="wrap">
 <div class="title"><h1>{ICON}Downloads Keeper</h1><span class="version">{esc(version)}</span></div>
-<p class="lede">Sorts what lands in Downloads: movies to Radarr, shows to Sonarr, so they play in Jellyfin. The rest
-goes to Files/.</p>
+<p class="lede">Sorts what lands in Downloads: movies to Radarr, shows to Sonarr, so they play in Jellyfin. The rest goes to Files/.</p>
 <div class="state">{live("live-status", ' aria-live="polite"')}{live("live-run")}</div>
 </div></header>
-<nav class="tabs" aria-label="Sections"><div class="wrap"><a href="#overview">Overview</a><a href="#activity">Activity</a>
-<a href="#how">How it works</a><a href="#settings">Settings</a></div></nav>
+<nav class="tabs" aria-label="Sections"><div class="wrap">
+<a href="#needs">Needs{needs_badge}</a>
+<a href="#now">Now{now_badge}</a>
+<a href="#flow">Flow</a>
+<a href="#activity">Activity</a>
+<a href="#settings">Settings</a>
+</div></nav>
 <main class="wrap">
 {message}
-<section id="overview" class="panel" aria-label="Overview"><div class="cols">
-<div id="needs"><h2>Needs you</h2><p class="sub">What the keeper could not do on its own, and where to fix it.</p>
-{live("live-needs")}</div>
-<div><h2>Apps</h2><p class="sub">Checked every {esc(every())}. <a href="#how">What each one does</a></p>
-{live("live-apps")}
-<h2 class="next">Latest</h2>{live("live-latest")}<p class="more-link"><a href="#activity">All activity</a></p></div>
-</div></section>
-<section id="activity" class="panel" aria-labelledby="activity-h"><h2 id="activity-h">Activity</h2>
-<p class="sub">What it did and why, newest first. Tap a line for the reason.</p>
-{live("live-activity")}</section>
-<section id="how" class="panel" aria-labelledby="how-h"><h2 id="how-h">How it works</h2>
-<p class="sub" id="connects">Where downloads come from, where the keeper sends them, and whether each app answers.</p>
+<div class="top-band{calm_cls}">
+<section id="needs" class="panel" aria-labelledby="needs-h"><div class="sec-h"><div><h2 id="needs-h">Needs you</h2>
+<p class="sub">What the keeper could not do on its own, and where to fix it.</p></div></div>
+{live("live-needs")}</section>
+<section id="now" class="panel" aria-labelledby="now-h"><div class="sec-h"><div><h2 id="now-h">Happening now</h2>
+<p class="sub">Active torrents, imports, storage, and connected apps.</p></div></div>
+<div class="now-grid">{live("live-now")}{live("live-apps")}</div></section>
+</div>
+<section id="flow" class="panel" aria-labelledby="flow-h"><div class="sec-h"><div><h2 id="flow-h">How it works</h2>
+<p class="sub">Live paths from sources through the keeper to Jellyfin. Select any box or follow an item.</p></div></div>
 {live("live-flow")}
-<h2 class="next" id="rules">The rules it follows</h2>
-{render_rules()}
-<details class="report"><summary>Keeper report, as written to Downloads</summary><div class="md">{report_html}</div>
-</details></section>
-<section id="settings" class="panel" aria-labelledby="settings-h"><h2 id="settings-h">Settings</h2>
-<p class="sub">Saved here, in the app's own data folder.</p>
+<div class="flow-docs">
+<details class="drawer"><summary>The rules it follows</summary>{render_rules()}</details>
+<details class="report"><summary>Keeper report, as written to Downloads</summary><div class="md">{report_html}</div></details>
+</div></section>
+<section id="activity" class="panel" aria-labelledby="activity-h"><div class="sec-h"><div><h2 id="activity-h">Activity</h2>
+<p class="sub">What it did and why, newest first. Tap a row for the reason.</p></div></div>
+<div class="activity-controls">
+<div class="chips" role="group" aria-label="Filter activity">
+<button type="button" class="chip" data-filter="all" aria-pressed="true">All</button>
+<button type="button" class="chip" data-filter="import" aria-pressed="false">Imports</button>
+<button type="button" class="chip" data-filter="need" aria-pressed="false">Needs &amp; errors</button>
+<button type="button" class="chip" data-filter="seed" aria-pressed="false">Seeding</button>
+<button type="button" class="chip" data-filter="settings" aria-pressed="false">Settings</button>
+</div>
+<button type="button" class="btn-ghost btn-sm" id="activity-toggle" aria-pressed="false" hidden>Show all</button>
+</div>
+{live("live-activity")}</section>
+<section id="settings" class="panel" aria-labelledby="settings-h"><div class="sec-h"><div><h2 id="settings-h">Settings</h2>
+<p class="sub">Saved here, in the app's own data folder.</p></div></div>
 {render_settings(keys, saved, user)}</section>
 <footer>Downloads Keeper {esc(version)} · <a href="https://github.com/kshanxs/downloads-keeper">Source and help</a></footer>
 </main></body></html>
