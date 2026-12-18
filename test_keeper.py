@@ -650,6 +650,73 @@ class BusyTorrents(Loose):
         self.assertEqual((self.dl / "Files" / "notes.txt").read_text(), "mine")
 
 
+class QbitUnsorted(Loose):
+    """A finished qBittorrent movie or show with no category, loose in Torrents/, is listed under Needs you until
+    the library has it; the keeper never moves it."""
+
+    def setUp(self):
+        super().setUp()
+        tor = self.dl / "Torrents"
+        for name, value in (("QBIT", "http://qbit"), ("TORRENTS_DIR", str(tor)), ("MOVIES_DL_DIR", str(tor / "Movies")),
+                            ("TV_DL_DIR", str(tor / "TV")), ("INCOMPLETE_DIR", str(tor / "_incomplete"))):
+            patch = mock.patch.object(keeper, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        tor.mkdir(exist_ok=True)
+        self.video = tor / "Some.Movie.2026.1080p.mp4"
+        self.video.write_text("video")
+        self.t = {"hash": "ABC1", "name": self.video.name, "category": "", "progress": 1,
+                  "save_path": str(tor), "content_path": str(self.video)}
+
+    def watch(self, torrents=None, files=None):
+        files = [{"name": self.video.name, "size": 5 * GB}] if files is None else files
+        answers = lambda path, form=None: files if path.startswith("/torrents/files") else \
+            ([self.t] if torrents is None else torrents)
+        with mock.patch.object(keeper, "qbit", side_effect=answers):
+            keeper.watch_qbittorrent(self.state)
+
+    def test_a_loose_movie_is_listed_with_where_to_import_it(self):
+        self.watch()
+        what, why, fix = page_words(self.state, "qbit abc1")
+        self.assertEqual(what, f"Found {self.video.name} in qBittorrent, not sorted into the library")
+        self.assertIn("without the Radarr category", why)
+        self.assertIn("Radarr > Wanted > Manual Import", fix)
+        self.assertTrue(self.video.exists())  # never moved
+
+    def test_categorised_unfinished_sorted_or_non_video_torrents_are_not_listed(self):
+        for change in ({"category": "radarr"}, {"progress": 0.5},
+                       {"content_path": str(self.dl / "Torrents" / "Movies" / self.video.name)}):
+            self.watch([{**self.t, **change}])
+            self.assertEqual(self.state.data["needs_look"], {}, change)
+        self.watch(files=[{"name": "setup.exe", "size": 5 * GB}])
+        self.assertEqual(self.state.data["needs_look"], {})
+        os.link(self.video, self.dl / "library-copy.mp4")  # imported as a hardlink
+        self.watch()
+        self.assertEqual(self.state.data["needs_look"], {})
+
+    def test_the_entry_clears_once_it_is_imported_or_gone(self):
+        self.watch()
+        self.assertIn("qbit abc1", self.state.data["needs_look"])
+        self.watch(torrents=[])
+        self.assertEqual(self.state.data["needs_look"], {})
+        self.assertEqual(web.sentence(self.state.data["events"][0])[0], f"Took {self.video.name} off Needs you")
+
+    def test_a_dismissed_entry_stays_off_while_it_is_in_qbittorrent(self):
+        self.watch()
+        ok, message = keeper.do_request(self.state, "dismiss", "look:qbit abc1")
+        self.assertTrue(ok, message)
+        self.watch()
+        self.assertEqual(self.state.data["needs_look"], {})
+        self.assertFalse(keeper.do_request(self.state, "retry", "look:qbit abc1")[0])
+        self.watch(torrents=[])
+        self.assertEqual(self.state.data["qbit_dismissed"], {})
+
+    def test_without_qbittorrent_nothing_is_asked(self):
+        with mock.patch.object(keeper, "QBIT", ""), mock.patch.object(keeper, "qbit") as q:
+            keeper.watch_qbittorrent(self.state)
+        q.assert_not_called()
+
+
 class OneBadItem(Loose):
     """One torrent or loose item that fails is listed under Needs a look, and the others are still handled."""
 

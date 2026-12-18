@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.6
+
+- **Single-page redesign with a live interactive flowchart.** Replaced the four hidden tabs with one page and
+  a sticky jump bar (`Needs`, `Now`, `Flow`, `Activity`, `Settings`). Needs you collapses to one green line
+  when empty; Now shows in-flight torrents and pyLoad imports, storage usage across `Media/`, `Torrents/`,
+  and `Files/`, and grouped app pills; Activity adds category filter chips and a `Show 5` / `Show all` toggle;
+  Settings splits API keys and the port 9092 phone login into two cards with password show/hide toggles.
+- **Interactive live flowchart.** Shows sources, keeper decisions, staging folders, Jellyfin, and the hourly
+  loop in one responsive grid (five columns on desktop, vertical lanes on phones) with live SVG connectors,
+  node counts and statuses, click/keyboard node inspection, and **Follow an item** path tracing that survives
+  30-second `/live` refreshes. Draws qBittorrent honestly with a dashed untouched path for categorized
+  downloads and a dashed warning path to Needs you for uncategorized movies and shows (`qbit_unsorted`).
+- **qBittorrent movies and shows nobody sorts are listed.** A finished qBittorrent torrent with no category
+  that holds a movie or episodes and sits loose in `Torrents/` never reaches Radarr, Sonarr or Jellyfin, since
+  the keeper leaves qBittorrent's torrents alone. It is now listed under Needs you, and in the report, with where
+  to import it, until the library has it or it leaves qBittorrent. Dismissing it keeps it off while it stays.
+
 ## 1.0.5
 
 - **A page you do not have to scroll.** Four tabs: Overview, Activity, How it works and Settings, each

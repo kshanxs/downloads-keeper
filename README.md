@@ -82,22 +82,29 @@ back), and with a Jellyfin key it warns when a Jellyfin library points at all of
 
 ## The app's page
 
-Open Downloads Keeper on Umbrel. The header says what it does, when it last ran, and one overall state:
-all good, how many things need you, or the worst problem by name. Below it are four tabs, each about one
-screen long:
+Open Downloads Keeper on Umbrel. The header shows what it does, when it last ran, and the overall state:
+all good, how many things need you, or the worst problem by name. Below it is a sticky section bar for
+jumping straight to **Needs**, **Now**, **Flow**, **Activity**, or **Settings** on one page:
 
-- **Overview**: Needs you (what it could not sort, files left in Torrents after seeding, an app that is
-  down or has no key), one line each with where it came from. A tap shows why and where to fix it; what
-  stops the keeper is open from the start. Beside it, every app as a small tile with whether it answered
-  the last check (every minute), and the five latest events.
-- **Activity**: what it did, one line each, grouped by day. A tap shows the reason.
-- **How it works**: how Jellyseerr, Transmission, pyLoad, qBittorrent, the phone login, the keeper's
-  folders, Radarr, Sonarr, Prowlarr, Recyclarr, Media and Jellyfin connect, what the keeper uses each
-  for, the rules it follows, and the latest Keeper report.
-- **Settings**: API keys and the Transmission login for phone apps.
+- **Needs**: what the keeper could not sort on its own (stoppers like a down app or missing key open first,
+  followed by unmatched items, failed imports, kept files, and unsorted qBittorrent movies or shows in
+  `Torrents/`), with why, where to fix it, and a button to trace the item in the flowchart. Collapses to a
+  single green bar when nothing needs you.
+- **Now**: torrents and pyLoad downloads currently in flight, loose qBittorrent items, folder space across
+  `Media/`, `Torrents/`, and `Files/` (plus files untouched for 90+ days), and grouped app status pills that
+  jump to that step in the flowchart.
+- **Flow**: a live interactive flowchart from sources (Transmission, qBittorrent, pyLoad, Radarr/Sonarr/Jellyseerr
+  requests) through the keeper's checks and staging folders to Jellyfin, plus the hourly repair and report loop.
+  Live counts and statuses appear on each box. Selecting a box opens an inspector with rules, active items,
+  and recent events; **Follow an item** highlights an active item's exact path, including the dashed warning
+  path for uncategorized qBittorrent media. The rules and the latest Keeper report sit in drawers underneath.
+- **Activity**: what it did, grouped by day, with filter chips (`All`, `Imports`, `Needs & errors`, `Seeding`,
+  `Settings`) and a `Show 5` / `Show all` toggle. Tap a row for the reason.
+- **Settings**: side-by-side cards for API keys and the Transmission phone login on port 9092.
 
-The tabs are plain links (`#activity`, `#settings`), so a tab can be bookmarked. The status refreshes every
-30 seconds while the page is open, and follows the light or dark setting of the device.
+The page works without JavaScript (every section is readable and forms post normally). With JavaScript, the
+status, counts, and flowchart update every 30 seconds in place without losing your selected node or traced
+item, in light or dark mode.
 
 **API keys.** Radarr, Sonarr and Prowlarr keys are read from those apps' own settings
 (`config.xml`) when Downloads Keeper starts, so there is nothing to copy. Restart Downloads Keeper after

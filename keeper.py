@@ -304,7 +304,7 @@ class State:
     def __init__(self, path: Path):
         self.path = path
         empty = {"torrents": {}, "pyload": {}, "events": [], "needs_look": {}, "fixes": [], "problems": {}, "kept": {},
-                 "apps": {}}
+                 "apps": {}, "qbit_dismissed": {}}
         self.data = dict(empty)
         if path.exists():
             try:
@@ -1040,6 +1040,46 @@ def tidy(state: State) -> None:
     set_errors(state, "loose error ", errors)
 
 
+QBIT_LOOSE = "qbit "  # Needs you key prefix: a finished qBittorrent movie or show nobody sorts
+
+
+def watch_qbittorrent(state: State) -> None:
+    """Flags a finished qBittorrent torrent that holds a movie or episodes, has no category and sits loose in
+    Torrents/, until its videos are in the library (hardlinked) or it leaves qBittorrent. qBittorrent is for
+    everything else, so the keeper never moves or imports its torrents; such a download was added by hand without
+    the Radarr or Sonarr category and neither app will ever pick it up, so Jellyfin never shows it."""
+    if not QBIT:
+        return
+    found = set()
+    for t in qbit("/torrents/info") or []:
+        h, content = str(t.get("hash", "")).lower(), os.path.normpath(t.get("content_path") or "")
+        if not h or t.get("category") or (t.get("progress") or 0) < 1 or not within(content, TORRENTS_DIR) \
+                or any(within(content, d) for d in (MOVIES_DL_DIR, TV_DL_DIR, INCOMPLETE_DIR)):
+            continue
+        files = qbit(f"/torrents/files?hash={h}") or []
+        save = t.get("save_path") or TORRENTS_DIR
+        videos = main_videos([f for f in files if isinstance(f, dict) and "name" in f and "size" in f])
+        try:
+            in_library = bool(videos) and all(os.stat(os.path.join(save, v["name"])).st_nlink > 1 for v in videos)
+        except OSError:
+            in_library = False
+        if not videos or in_library:
+            continue
+        found.add(QBIT_LOOSE + h)
+        if QBIT_LOOSE + h in state.data["qbit_dismissed"]:  # the owner dismissed it: left alone while it stays
+            continue
+        app = "Sonarr" if is_tv(t.get("name") or "") else "Radarr"
+        state.flag(QBIT_LOOSE + h, f'qBittorrent download "{t.get("name")}" is not sorted', "qbit_unsorted",
+                   name=t.get("name") or h, source="qbit", app=app,
+                   path=os.path.relpath(content, str(DOWNLOADS)) if within(content, str(DOWNLOADS)) else content)
+    state.data["qbit_dismissed"] = {k: v for k, v in state.data["qbit_dismissed"].items() if k in found}
+    for key in [k for k in state.data["needs_look"] if k.startswith(QBIT_LOOSE) and k not in found]:
+        name = state.data["needs_look"][key].get("name", key) if isinstance(state.data["needs_look"][key], dict) else key
+        state.unflag(key)
+        state.event(f"no longer needs a look (sorted or gone from qBittorrent): {name}", "need_cleared", name=name,
+                    source="qbit", where="the unsorted qBittorrent downloads")
+
+
 # ----------------------------------------------------------------------------- needs a look that are gone
 
 def need_subject(key: str, look) -> tuple[str, str]:
@@ -1396,6 +1436,12 @@ def do_request(state: State, action: str, need: str) -> tuple[bool, str]:
     look = looks[key]
     name = str(_get(look, "name") or key)
     done = "it stays sorted by hand"
+    if key.startswith(QBIT_LOOSE):
+        if action == "retry":
+            return False, ("nothing to retry: the keeper never moves qBittorrent's torrents. Import it in Radarr or "
+                           "Sonarr > Wanted > Manual Import, or dismiss it")
+        state.data["qbit_dismissed"][key] = time.time()
+        done = "it stays off Needs you while it is in qBittorrent"
     if action == "retry":
         source, subject = need_subject(key, look)
         if _get(look, "kind") in ("still_importing", "error"):  # an import may still run: asking again doubles it
@@ -1469,7 +1515,7 @@ def tick(state: State, hourly=()) -> None:
              ("Creating Media/Movies and Media/TV", make_library_roots),  # with or without a Radarr key
              ("Checking the apps", check_apps)]  # the page shows which apps answer, also without a Radarr key
     keyed = [("Sorting Transmission torrents", handle_torrents), ("Seeding limits", enforce_seed_time),
-             ("Tidying Downloads", tidy)]
+             ("Tidying Downloads", tidy), ("Checking qBittorrent for movies and shows", watch_qbittorrent)]
     clear = ("Clearing what is gone", prune_needs)  # after the steps that flag, before the report lists them
     if KEYS["radarr"]:
         problems.pop("Radarr API key", None)
