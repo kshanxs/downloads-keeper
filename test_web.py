@@ -272,8 +272,10 @@ class Page(unittest.TestCase):
         self.assertIn("1 kept", [b["text"] for b in by_id["torrents_movies"]["badges"]])
         self.assertIn("3 aged 90d+", [b["text"] for b in by_id["files_dir"]["badges"]])
         self.assertIn("FlareSolverr proxy", [b["text"] for b in by_id["hourly_repair"]["badges"]])
-        # Honest qBittorrent paths: categorized untouched (other) vs uncategorized warning to Needs you (gap)
+        # Honest qBittorrent paths: radarr/tv-sonarr join Radarr/Sonarr (solid movie/tv), other stays dashed (other), uncategorized warns to Needs you (gap)
         edges = {(e["from"], e["to"]): e for e in data["edges"]}
+        self.assertEqual(edges[("qbit_check", "radarr")]["kind"], "movie")
+        self.assertEqual(edges[("qbit_check", "sonarr")]["kind"], "tv")
         self.assertEqual(edges[("qbit_check", "torrents_other")]["kind"], "other")
         self.assertEqual(edges[("qbit_check", "needs_node")]["kind"], "gap")
         qbit_trace = data["traces"]["look:qbit abc"]
@@ -330,12 +332,44 @@ class Page(unittest.TestCase):
         need, = web.needs_you(state, 1060)
         self.assertEqual(need.kind, "qbit_unsorted")
         self.assertEqual(need.meta, "qBittorrent · 2 min ago")
-        self.assertIn("never moves qBittorrent", need.why)
+        self.assertNotIn("never moves qBittorrent", need.why)
+        self.assertIn("set its category in qBittorrent to radarr (movies) or tv-sonarr (shows) and the keeper imports it", need.fix)
         now_html = web.render_now(state, 1060)
         self.assertIn("Loose in Torrents/ (qBittorrent)", now_html)
         flow_html = web.render_flow(state, web.api_keys({}, {}), "", 1060)
         self.assertIn("1 no-category", flow_html)
         self.assertIn("1 loose qBit", flow_html)
+
+    def test_qbit_categorized_import_appears_in_now_and_flowchart_traces(self):
+        state = {
+            "last_run": 1000,
+            "apps": {a: {"state": "ok"} for a in web.FLOW_APPS},
+            "qbit": {
+                "qh1": {"name": "Qbit.Film.2024", "status": "movie", "category": "radarr", "ts": 950,
+                        "import": {"app": "Radarr", "command": 2}},
+                "qh2": {"name": "Qbit.Show.S01", "status": "done", "category": "tv-sonarr", "ts": 900,
+                        "series": "Show"},
+            },
+            "needs_look": {
+                "qbit:qh3": {"kind": "import_failed", "name": "Bad.Qbit.2024", "source": "qbit", "app": "Radarr",
+                             "ts": 960, "detail": "Radarr said no"},
+            },
+        }
+        now_html = web.render_now(state, 1060)
+        self.assertIn("Qbit.Film.2024", now_html)
+        self.assertIn("Radarr importing (qBittorrent)", now_html)
+        data = web.flow_data(state, web.api_keys({"radarr": KEY}, {"FOUND_SONARR_KEY": KEY}), "", 1060)
+        by_id = {n["id"]: n for n in data["nodes"]}
+        self.assertIn("2 tracked", [b["text"] for b in by_id["qbittorrent"]["badges"]])
+        self.assertIn("1 importing", [b["text"] for b in by_id["radarr"]["badges"]])
+        self.assertEqual(data["traces"]["qbit:qh1"]["nodes"],
+                         ["qbittorrent", "qbit_check", "radarr", "media_movies", "jellyfin"])
+        self.assertIn("e-qb-rad", data["traces"]["qbit:qh1"]["edges"])
+        self.assertEqual(data["traces"]["qbit:qh2"]["nodes"],
+                         ["qbittorrent", "qbit_check", "sonarr", "media_tv", "jellyfin"])
+        self.assertIn("e-qb-son", data["traces"]["qbit:qh2"]["edges"])
+        self.assertEqual(data["traces"]["look:qbit:qh3"]["nodes"],
+                         ["qbittorrent", "qbit_check", "radarr", "needs_node"])
 
     def test_activity_is_grouped_by_day(self):
         now = time.mktime((2026, 12, 15, 12, 0, 0, 0, 0, -1))
@@ -493,7 +527,7 @@ class Tick(DataDir):
             patch = mock.patch.object(keeper, name, str(web.DATA / name))
             patch.start()
             self.addCleanup(patch.stop)
-        for step in ("check_apps", "watch_qbittorrent"):  # they ask the real apps over the network
+        for step in ("check_apps", "handle_qbit", "watch_qbittorrent"):  # they ask the real apps over the network
             patch = mock.patch.object(keeper, step)
             patch.start()
             self.addCleanup(patch.stop)
@@ -624,6 +658,10 @@ class Sentences(unittest.TestCase):
          "Imported A (2020) and B (2021) into Media/Movies through Radarr", "3 minutes"),
         (dict(kind="imported", name="Show.S01", titles=["Show"], source="loose", app="Sonarr", by="keeper", count=8),
          "Moved 8 episode files of Show from Downloads into Media/TV through Sonarr", "pyLoad"),
+        (dict(kind="imported", name="Qbit.2024", titles=["Qbit (2024)"], source="qbit", app="Radarr", by="keeper", count=1),
+         "Imported Qbit (2024) from qBittorrent into Media/Movies through Radarr", "qBittorrent keeps seeding"),
+        (dict(kind="qbit_mismatch", name="Show.S01", category="radarr", app="Sonarr"),
+         "Sent qBittorrent download Show.S01 to Sonarr despite its radarr category", "followed what the files are"),
         (dict(kind="seed_stopped", name="X", days=7), "Stopped seeding X", "7 days"),
         (dict(kind="seed_done", name="X", kept=0), "Removed X from Transmission after seeding", "library copy stays"),
         (dict(kind="seed_done", name="X", kept=2),
@@ -661,6 +699,13 @@ class Sentences(unittest.TestCase):
                 got_what, got_why = web.sentence([1, "raw text", data])
                 self.assertEqual(got_what, what)
                 self.assertIn(why, got_why)
+        # Also verify the extra source="qbit" and qBittorrent category settings sentence variants
+        self.assertEqual(web.sentence([1, "", dict(kind="imported", name="Qbit.2024", titles=["Qbit (2024)"],
+                                                   source="qbit", app="Radarr", by="keeper", count=1)])[0],
+                         "Imported Qbit (2024) from qBittorrent into Media/Movies through Radarr")
+        self.assertEqual(web.sentence([1, "", dict(kind="settings", app="qBittorrent",
+                                                   keys=["movie_category", "tv_category"])])[0],
+                         "Put back qBittorrent's movie category and TV category")
 
     def test_an_event_from_before_or_from_another_version_reads_as_its_text(self):
         self.assertEqual(web.sentence([1, "sorted: X - imported by Radarr"]), ("Sorted: X - imported by Radarr", ""))

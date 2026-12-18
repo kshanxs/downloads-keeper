@@ -680,6 +680,8 @@ class QbitUnsorted(Loose):
         what, why, fix = page_words(self.state, "qbit abc1")
         self.assertEqual(what, f"Found {self.video.name} in qBittorrent, not sorted into the library")
         self.assertIn("without the Radarr category", why)
+        self.assertNotIn("never moves qBittorrent", why)
+        self.assertIn("set its category in qBittorrent to radarr (movies) or tv-sonarr (shows) and the keeper imports it", fix)
         self.assertIn("Radarr > Wanted > Manual Import", fix)
         self.assertTrue(self.video.exists())  # never moved
 
@@ -1194,6 +1196,276 @@ class SettingsRecords(unittest.TestCase):
         self.assertEqual((notes, lasting), ([1, 1, 1, 2], [True, True, False, True]))
         self.fix(state)  # the key is gone: nothing is known about the libraries any more
         self.assertNotIn("jellyfin_all_downloads", state.data)
+
+    def test_qbittorrent_categories_are_created_and_fixed_hourly(self):
+        state = keeper.State(Path(tempfile.mkdtemp(prefix="keeper-state-")) / "state.json")
+        good_prefs = {"save_path": keeper.TORRENTS_DIR, "temp_path_enabled": True, "temp_path": keeper.INCOMPLETE_DIR,
+                      "auto_tmm_enabled": True, "category_changed_tmm_enabled": True,
+                      "torrent_changed_tmm_enabled": True, "upnp": False}
+        # First: missing both categories -> createCategory for each
+        calls = []
+
+        def qbit_create(path, form=None):
+            calls.append((path, form))
+            if path == "/app/preferences":
+                return good_prefs
+            if path == "/torrents/categories":
+                return {}
+            return None
+
+        good_tr = {"download-dir": keeper.TORRENTS_DIR, "incomplete-dir": keeper.INCOMPLETE_DIR,
+                   "incomplete-dir-enabled": True, "seedRatioLimited": True, "seedRatioLimit": keeper.RATIO,
+                   "port-forwarding-enabled": False, "rename-partial-files": True}
+        rad = lambda method, path, body=None, **p: [{"path": keeper.MOVIE_ROOT}] if path == "/rootfolder" else []
+        with mock.patch.dict(keeper.KEYS, {"radarr": KEY}, clear=True), \
+                mock.patch.object(keeper, "QBIT", "http://qbit"), \
+                mock.patch.object(keeper, "qbit", side_effect=qbit_create), \
+                mock.patch.object(keeper, "transmission", return_value=good_tr), \
+                mock.patch.object(keeper, "fix_clients", return_value=[]), \
+                mock.patch.object(keeper, "radarr", side_effect=rad):
+            keeper.fix_settings(state)
+        self.assertEqual(calls, [
+            ("/app/preferences", None),
+            ("/torrents/categories", None),
+            ("/torrents/createCategory", {"category": keeper.CATEGORY, "savePath": keeper.MOVIES_DL_DIR}),
+            ("/torrents/createCategory", {"category": keeper.TV_CATEGORY, "savePath": keeper.TV_DL_DIR}),
+        ])
+        self.assertEqual(state.data["events"][0][2],
+                         {"kind": "settings", "app": "qBittorrent", "keys": ["movie_category", "tv_category"]})
+        self.assertEqual(web.sentence(state.data["events"][0])[0],
+                         "Put back qBittorrent's movie category and TV category")
+
+        # Second: drifted savePath on tv-sonarr -> editCategory only for that one
+        calls.clear()
+
+        def qbit_edit(path, form=None):
+            calls.append((path, form))
+            if path == "/app/preferences":
+                return good_prefs
+            if path == "/torrents/categories":
+                return {keeper.CATEGORY: {"name": keeper.CATEGORY, "savePath": keeper.MOVIES_DL_DIR},
+                        keeper.TV_CATEGORY: {"name": keeper.TV_CATEGORY, "savePath": "/downloads/wrong"}}
+            return None
+
+        with mock.patch.dict(keeper.KEYS, {"radarr": KEY}, clear=True), \
+                mock.patch.object(keeper, "QBIT", "http://qbit"), \
+                mock.patch.object(keeper, "qbit", side_effect=qbit_edit), \
+                mock.patch.object(keeper, "transmission", return_value=good_tr), \
+                mock.patch.object(keeper, "fix_clients", return_value=[]), \
+                mock.patch.object(keeper, "radarr", side_effect=rad):
+            keeper.fix_settings(state)
+        self.assertEqual(calls, [
+            ("/app/preferences", None),
+            ("/torrents/categories", None),
+            ("/torrents/editCategory", {"category": keeper.TV_CATEGORY, "savePath": keeper.TV_DL_DIR}),
+        ])
+        self.assertEqual(state.data["events"][0][2],
+                         {"kind": "settings", "app": "qBittorrent", "keys": ["tv_category"]})
+
+        # Third: categories already right -> no create/edit calls
+        calls.clear()
+
+        def qbit_ok(path, form=None):
+            calls.append((path, form))
+            if path == "/app/preferences":
+                return good_prefs
+            if path == "/torrents/categories":
+                return {keeper.CATEGORY: {"name": keeper.CATEGORY, "savePath": keeper.MOVIES_DL_DIR},
+                        keeper.TV_CATEGORY: {"name": keeper.TV_CATEGORY, "savePath": keeper.TV_DL_DIR}}
+            return None
+
+        with mock.patch.dict(keeper.KEYS, {"radarr": KEY}, clear=True), \
+                mock.patch.object(keeper, "QBIT", "http://qbit"), \
+                mock.patch.object(keeper, "qbit", side_effect=qbit_ok), \
+                mock.patch.object(keeper, "transmission", return_value=good_tr), \
+                mock.patch.object(keeper, "fix_clients", return_value=[]), \
+                mock.patch.object(keeper, "radarr", side_effect=rad):
+            keeper.fix_settings(state)
+        self.assertEqual(calls, [("/app/preferences", None), ("/torrents/categories", None)])
+
+
+class QbitCategories(Downloads):
+    """Finished qBittorrent torrents in radarr/tv-sonarr are imported once as a copy (hardlink) while
+    qBittorrent keeps seeding; unfinished, already-in-library, and other categories stay untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock(self)
+        tor = self.dl / "Torrents"
+        for name, value in (("QBIT", "http://qbit"), ("TORRENTS_DIR", str(tor)),
+                            ("MOVIES_DL_DIR", str(tor / "Movies")), ("TV_DL_DIR", str(tor / "TV")),
+                            ("INCOMPLETE_DIR", str(tor / "_incomplete")), ("MIN_VIDEO", 1)):
+            patch = mock.patch.object(keeper, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (tor / "Movies").mkdir(parents=True)
+        (tor / "TV").mkdir(parents=True)
+        self.tor = tor
+
+    def make_torrent(self, subdir: str, name: str, filename: str, category: str, h: str = "H1",
+                     progress: float = 1) -> tuple[dict, Path]:
+        save = self.tor / subdir
+        folder = save / name
+        folder.mkdir(parents=True, exist_ok=True)
+        video = folder / filename
+        video.write_text("video")
+        t = {"hash": h, "name": name, "category": category, "progress": progress,
+             "save_path": str(save), "content_path": str(folder)}
+        return t, video
+
+    def run_qbit(self, torrents_list, files_by_hash, radarr_arr=None, sonarr_arr=None, classify_ret=None):
+        qbit_calls = []
+
+        def qbit_call(path, form=None):
+            qbit_calls.append((path, form))
+            if path == "/torrents/info":
+                return torrents_list
+            if path.startswith("/torrents/files?hash="):
+                return files_by_hash.get(path.split("=", 1)[1], [])
+            raise AssertionError(f"unexpected qbit call: {path} {form}")
+
+        rad = radarr_arr or FakeArr([])
+        son = sonarr_arr or FakeArr([])
+        cls_patch = mock.patch.object(keeper, "classify", return_value=classify_ret) if classify_ret else mock.patch.object(keeper, "classify", wraps=keeper.classify)
+        with mock.patch.object(keeper, "qbit", side_effect=qbit_call), \
+                mock.patch.dict(keeper.KEYS, {"radarr": KEY, "sonarr": KEY}, clear=True), \
+                mock.patch.object(keeper, "radarr", side_effect=rad), \
+                mock.patch.object(keeper, "sonarr", side_effect=son), cls_patch:
+            keeper.handle_qbit(self.state)
+        return qbit_calls
+
+    def test_finished_radarr_torrent_is_imported_once_as_copy_and_followed_to_completion(self):
+        t, video = self.make_torrent("Movies", "Film.2024.1080p", "film.mkv", keeper.CATEGORY, h="ABC1")
+        movie = {"tmdbId": 42, "title": "Film", "year": 2024, "id": 7}
+        cls = {"kind": "movie", "why": "1 movie(s)", "files": {"Film.2024.1080p/film.mkv": movie}}
+        rad = FakeArr([{"path": str(video)}], status="started")
+        son = mock.MagicMock()
+
+        calls1 = self.run_qbit([t], {"abc1": [{"name": "Film.2024.1080p/film.mkv", "size": 5 * GB}]},
+                               radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        self.assertEqual(len(rad.posted), 1)
+        self.assertEqual(rad.posted[0]["importMode"], "copy")
+        self.assertEqual(rad.posted[0]["files"][0]["path"], str(video))
+        son.assert_not_called()
+        self.assertIn("abc1", self.state.data["qbit"])
+        self.assertEqual(self.state.data["qbit"]["abc1"]["status"], "movie")
+        self.assertTrue(video.exists())
+
+        # Still running -> asked once, not posted again; after IMPORT_NOTE flags still_importing
+        self.clock.now += keeper.IMPORT_NOTE + 10
+        calls2 = self.run_qbit([t], {"abc1": [{"name": "Film.2024.1080p/film.mkv", "size": 5 * GB}]},
+                               radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        self.assertEqual(len(rad.posted), 1)
+        self.assertIn("qbit:abc1", self.state.data["needs_look"])
+        self.assertEqual(self.state.data["needs_look"]["qbit:abc1"]["kind"], "still_importing")
+
+        # Completed -> done, still_importing cleared, imported event with source="qbit"
+        rad.status = "completed"
+        calls3 = self.run_qbit([t], {"abc1": [{"name": "Film.2024.1080p/film.mkv", "size": 5 * GB}]},
+                               radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        self.assertEqual(len(rad.posted), 1)
+        self.assertEqual(self.state.data["qbit"]["abc1"]["status"], "done")
+        self.assertNotIn("qbit:abc1", self.state.data["needs_look"])
+        imported_ev = next(e for e in self.state.data["events"] if len(e) > 2 and e[2]["kind"] == "imported")
+        self.assertEqual(imported_ev[2]["source"], "qbit")
+        self.assertIn("from qBittorrent", web.sentence(imported_ev)[0])
+
+        # Subsequent tick -> done, never re-imported, only reads /torrents/info
+        calls4 = self.run_qbit([t], {"abc1": [{"name": "Film.2024.1080p/film.mkv", "size": 5 * GB}]},
+                               radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        self.assertEqual(len(rad.posted), 1)
+        for path, form in calls1 + calls2 + calls3 + calls4:
+            self.assertIsNone(form)
+            self.assertIn(path.split("?")[0], ("/torrents/info", "/torrents/files"))
+
+    def test_tv_sonarr_category_goes_to_sonarr_as_copy(self):
+        t, video = self.make_torrent("TV", "Show.S01.1080p", "Show.S01E01.mkv", keeper.TV_CATEGORY, h="TV1")
+        show = {"tvdbId": 99, "title": "Show", "year": 2023, "id": 12}
+        cls = {"kind": "tv", "why": "TV: Show", "files": {}, "series": show}
+        rad = mock.MagicMock()
+        son = FakeArr([{"path": str(video), "episodes": [{"id": 101}]}], status="completed")
+
+        calls = self.run_qbit([t], {"tv1": [{"name": "Show.S01.1080p/Show.S01E01.mkv", "size": 2 * GB}]},
+                              radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        self.run_qbit([t], {"tv1": [{"name": "Show.S01.1080p/Show.S01E01.mkv", "size": 2 * GB}]},
+                      radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        rad.assert_not_called()
+        self.assertEqual(len(son.posted), 1)
+        self.assertEqual(son.posted[0]["importMode"], "copy")
+        self.assertEqual(self.state.data["qbit"]["tv1"]["status"], "done")
+        self.assertTrue(all(form is None for _, form in calls))
+
+    def test_unfinished_already_in_library_and_other_category_torrents_are_untouched(self):
+        unfinished, _ = self.make_torrent("Movies", "Downloading.2024", "a.mkv", keeper.CATEGORY, h="U1", progress=0.5)
+        in_lib, lib_vid = self.make_torrent("Movies", "Already.2024", "b.mkv", keeper.CATEGORY, h="L1", progress=1)
+        lib_dir = self.dl / "Media" / "Movies" / "Already (2024)"
+        lib_dir.mkdir(parents=True)
+        os.link(lib_vid, lib_dir / "Already (2024).mkv")
+        other, _ = self.make_torrent("Games", "Ubuntu.ISO", "ubuntu.mkv", "games", h="O1", progress=1)
+        uncat, _ = self.make_torrent("", "Loose.2024", "loose.mkv", "", h="N1", progress=1)
+        uncat["save_path"] = str(self.tor)
+        uncat["content_path"] = str(self.tor / "Loose.2024")
+
+        rad = mock.MagicMock()
+        son = mock.MagicMock()
+        calls = self.run_qbit(
+            [unfinished, in_lib, other, uncat],
+            {"u1": [{"name": "Downloading.2024/a.mkv", "size": GB}],
+             "l1": [{"name": "Already.2024/b.mkv", "size": GB}],
+             "o1": [{"name": "Ubuntu.ISO/ubuntu.mkv", "size": GB}],
+             "n1": [{"name": "Loose.2024/loose.mkv", "size": GB}]},
+            radarr_arr=rad, sonarr_arr=son,
+        )
+        rad.assert_not_called()
+        son.assert_not_called()
+        self.assertEqual(self.state.data["qbit"], {})
+        self.assertEqual(self.state.data["events"], [])
+        self.assertEqual(calls, [("/torrents/info", None), ("/torrents/files?hash=l1", None)])
+
+    def test_failed_import_is_listed_under_needs_you_and_cleared_when_gone(self):
+        t, video = self.make_torrent("Movies", "Bad.Movie.2024", "bad.mkv", keeper.CATEGORY, h="F1")
+        movie = {"tmdbId": 42, "title": "Bad Movie", "year": 2024, "id": 7}
+        cls = {"kind": "movie", "why": "1 movie(s)", "files": {"Bad.Movie.2024/bad.mkv": movie}}
+        rad = FakeArr([{"path": str(video)}], status="failed")
+
+        self.run_qbit([t], {"f1": [{"name": "Bad.Movie.2024/bad.mkv", "size": 5 * GB}]},
+                      radarr_arr=rad, classify_ret=cls)
+        self.run_qbit([t], {"f1": [{"name": "Bad.Movie.2024/bad.mkv", "size": 5 * GB}]},
+                      radarr_arr=rad, classify_ret=cls)
+        what, why, fix = page_words(self.state, "qbit:f1")
+        self.assertEqual(what, "Could not sort Bad.Movie.2024")
+        self.assertIn("Radarr could not import it", why)
+        self.assertIn("Radarr > Wanted > Manual Import", fix)
+        self.assertEqual(self.state.data["needs_look"]["qbit:f1"]["source"], "qbit")
+
+        # Needs you entry stays while qBittorrent is unreachable, clears once torrent leaves qBittorrent
+        with mock.patch.object(keeper, "transmission", return_value={"torrents": []}), \
+                mock.patch.object(keeper, "qbit", side_effect=urllib.error.URLError("down")):
+            keeper.prune_needs(self.state)
+        self.assertIn("qbit:f1", self.state.data["needs_look"])
+
+        with mock.patch.object(keeper, "transmission", return_value={"torrents": []}), \
+                mock.patch.object(keeper, "qbit", return_value=[]):
+            keeper.prune_needs(self.state)
+        self.assertNotIn("qbit:f1", self.state.data["needs_look"])
+
+    def test_classify_disagreeing_with_category_follows_classify_and_notes_it(self):
+        t, video = self.make_torrent("Movies", "Show.S01.1080p", "Show.S01E01.mkv", keeper.CATEGORY, h="M1")
+        show = {"tvdbId": 77, "title": "Show", "year": 2024, "id": 5}
+        cls = {"kind": "tv", "why": "TV: Show", "files": {}, "series": show}
+        rad = mock.MagicMock()
+        son = FakeArr([{"path": str(video), "episodes": [{"id": 201}]}], status="completed")
+
+        self.run_qbit([t], {"m1": [{"name": "Show.S01.1080p/Show.S01E01.mkv", "size": 2 * GB}]},
+                      radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        self.run_qbit([t], {"m1": [{"name": "Show.S01.1080p/Show.S01E01.mkv", "size": 2 * GB}]},
+                      radarr_arr=rad, sonarr_arr=son, classify_ret=cls)
+        rad.assert_not_called()
+        self.assertEqual(len(son.posted), 1)
+        self.assertEqual(son.posted[0]["importMode"], "copy")
+        mismatch = next(e for e in self.state.data["events"] if len(e) > 2 and e[2]["kind"] == "qbit_mismatch")
+        self.assertEqual(mismatch[2]["app"], "Sonarr")
+        self.assertIn("despite its radarr category", web.sentence(mismatch)[0])
 
 
 if __name__ == "__main__":

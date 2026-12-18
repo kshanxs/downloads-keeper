@@ -60,6 +60,11 @@ HINTS = {
     "loose": "`keeper show {id}` gives the keeper's record. Fix the cause in Radarr or Sonarr, then `keeper retry "
              "{id}`; a download already moved into Files/ must go back to the top of Downloads first. Or sort it by "
              "hand and `keeper dismiss {id}`.",
+    "qbit": "`keeper show {id}` gives the keeper's record. Fix the cause in Radarr or Sonarr (add or match the "
+            "title), then `keeper retry {id}` to import the torrent again, or `keeper dismiss {id}` once it is "
+            "sorted by hand.",
+    "qbit_unsorted": "Set the torrent's category in qBittorrent to radarr (movies) or tv-sonarr (shows) so the "
+                     "keeper imports it, or import it by hand and `keeper dismiss {id}`.",
     "kept": "Its files are in Downloads/{path}. Delete what is not needed (Media has no copy), then "
             "`keeper dismiss {id}`.",
     "still": "Usually nothing: it clears when the import ends. `keeper show {id}` gives when it began.",
@@ -115,9 +120,12 @@ def actions(st: dict, n: web.Need) -> tuple[list[str], str]:
             return ["dismiss"], HINTS["still"].format(id=n.key)
         if rec.get("kind") == "error":
             return ["run"], HINTS["errors"]
-        if web.importing(st, source, key.removeprefix("torrent error ").removeprefix("loose error ")):
+        if rec.get("kind") == "qbit_unsorted":
+            return ["dismiss"], HINTS["qbit_unsorted"].format(id=n.key)
+        subject = key.removeprefix("torrent error ").removeprefix("loose error ").removeprefix("qbit error ").removeprefix("qbit:")
+        if web.importing(st, source, subject):
             return ["dismiss"], HINTS["still"].format(id=n.key)
-        if source in ("torrent", "loose"):
+        if source in ("torrent", "loose", "qbit"):
             return ["retry", "dismiss"], HINTS[source].format(id=n.key)
         return ["dismiss"], ""
     if kind == "kept":
@@ -167,11 +175,13 @@ def show_data(st: dict, nid: str) -> dict:
         raise Refused(f"no entry {nid!r} under Needs you (`keeper needs` lists them)")
     out = {"id": nid, "record": rec}
     if kind == "look":
-        subject = key.removeprefix("torrent error ").removeprefix("loose error ")
+        subject = key.removeprefix("torrent error ").removeprefix("loose error ").removeprefix("qbit error ").removeprefix("qbit:")
         if subject in web._dict(st.get("torrents")):
             out["torrent"] = st["torrents"][subject]
         if subject in web._dict(st.get("pyload")):
             out["import"] = st["pyload"][subject]
+        if subject in web._dict(st.get("qbit")):
+            out["qbit"] = st["qbit"][subject]
     return out
 
 
