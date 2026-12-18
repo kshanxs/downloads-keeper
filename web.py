@@ -822,9 +822,9 @@ h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.35; }
 /* Flowchart */
 .flow-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
   margin-bottom: 12px; }
-.tracer-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tracer-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
 .tracer-wrap label { font-size: 13px; font-weight: 600; color: var(--fg-muted); }
-.tracer-wrap select { min-height: 38px; max-width: 100%; padding: 0 10px; font: 13px/1.3 var(--sans); color: var(--fg);
+.tracer-wrap select { min-height: 38px; flex: 1 1 220px; min-width: 0; width: 100%; max-width: 100%; padding: 0 10px; font: 13px/1.3 var(--sans); color: var(--fg);
   background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
 .flow-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 14px; font-size: 12px; color: var(--fg-muted); }
 .legend-item { display: inline-flex; align-items: center; gap: 6px; }
